@@ -1,6 +1,9 @@
 //! Graphical front end. Every control talks to the running audio chain through
 //! `guitar_fx_core::chain::Control`, so changes are heard within one audio buffer.
 
+// Windows: a GUI program, so no console window opens beside it (debug builds keep one for messages).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[path = "guitar-fx-ui/theme.rs"]
 mod theme;
 
