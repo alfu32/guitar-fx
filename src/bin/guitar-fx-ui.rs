@@ -69,6 +69,8 @@ struct ScoreTex {
 }
 
 struct App {
+    coffee_open: bool,
+    coffee_qr: Option<egui::TextureHandle>,
     chain: Vec<Fx>,
     next_id: u64,
     running: Option<Running>,
@@ -138,6 +140,8 @@ impl App {
             user_bands: Vec::new(),
             band_name: "my-band".into(),
             band_view: BandView::Wave,
+            coffee_open: false,
+            coffee_qr: None,
             score_cache: Default::default(),
             band_cache: None,
             status: String::new(),
@@ -694,6 +698,109 @@ fn param_widget(ui: &mut egui::Ui, salt: &str, spec: &mut Spec, pi: usize) -> bo
     changed
 }
 
+const COFFEE_URL: &str = "https://buymeacoffee.com/alfu32";
+const COFFEE_QR: &[u8] = include_bytes!("guitar-fx-ui/buymeacoffee-qr.png");
+
+impl App {
+    /// Our own title bar (the native one is off): app name, drag area, the Buy Me a Coffee button and the
+    /// window buttons. The button sits right before minimise / maximise / close.
+    fn title_bar(&mut self, root: &mut egui::Ui, ctx: &egui::Context) {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        egui::Panel::top("titlebar").exact_size(30.0).show(root, |ui| {
+            let bar = ui.max_rect();
+            let drag = ui.interact(bar, ui.scope_id().with("drag"), egui::Sense::click_and_drag());
+            if drag.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            ui.horizontal_centered(|ui| {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("guitar-fx").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let wb = |t: &str| egui::Button::new(egui::RichText::new(t).size(15.0)).frame(false).min_size(egui::vec2(40.0, 24.0));
+                    if ui.add(wb("✕")).on_hover_text("Close").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.add(wb(if maximized { "🗗" } else { "🗖" })).on_hover_text(if maximized { "Restore" } else { "Maximize" }).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if ui.add(wb("—")).on_hover_text("Minimize").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    ui.add_space(8.0);
+                    let coffee = egui::Button::new(egui::RichText::new("☕ Buy me a coffee").color(egui::Color32::from_rgb(30, 30, 30)).strong())
+                        .fill(egui::Color32::from_rgb(255, 221, 0))
+                        .corner_radius(8.0);
+                    if ui.add(coffee).on_hover_text("Support guitar-fx: show the QR code").clicked() {
+                        self.coffee_open = !self.coffee_open;
+                    }
+                });
+            });
+        });
+        resize_edges(ctx, maximized);
+    }
+
+    /// The QR code pop-up with a link that opens the page.
+    fn coffee_window(&mut self, ctx: &egui::Context) {
+        if !self.coffee_open {
+            return;
+        }
+        let tex = self.coffee_qr.get_or_insert_with(|| {
+            let pm = resvg::tiny_skia::Pixmap::decode_png(COFFEE_QR).expect("bundled QR png");
+            let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
+            ctx.load_texture("coffee-qr", img, egui::TextureOptions::LINEAR)
+        });
+        let id = tex.id();
+        let mut open = true;
+        egui::Window::new("☕ Buy Me a Coffee").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new((id, egui::vec2(300.0, 300.0))));
+                ui.label("Scan with your phone, or:");
+                if ui.link(COFFEE_URL).clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(COFFEE_URL));
+                }
+            });
+        });
+        self.coffee_open = open;
+    }
+}
+
+/// With the native frame off the window has no resize border: a 5 px band around the edge resizes it.
+fn resize_edges(ctx: &egui::Context, maximized: bool) {
+    use egui::viewport::ResizeDirection as D;
+    if maximized {
+        return;
+    }
+    let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+    let r = ctx.content_rect();
+    let m = 5.0;
+    let (l, rt, t, b) = (p.x - r.left() < m, r.right() - p.x < m, p.y - r.top() < m, r.bottom() - p.y < m);
+    let dir = match (l, rt, t, b) {
+        (true, _, true, _) => Some(D::NorthWest),
+        (_, true, true, _) => Some(D::NorthEast),
+        (true, _, _, true) => Some(D::SouthWest),
+        (_, true, _, true) => Some(D::SouthEast),
+        (true, ..) => Some(D::West),
+        (_, true, ..) => Some(D::East),
+        (_, _, true, _) => Some(D::North),
+        (_, _, _, true) => Some(D::South),
+        _ => None,
+    };
+    if let Some(d) = dir {
+        use egui::CursorIcon as C;
+        ctx.set_cursor_icon(match d {
+            D::North | D::South => C::ResizeVertical,
+            D::East | D::West => C::ResizeHorizontal,
+            D::NorthWest | D::SouthEast => C::ResizeNwSe,
+            D::NorthEast | D::SouthWest => C::ResizeNeSw,
+        });
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
@@ -707,6 +814,9 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         self.record_levels();
+
+        self.title_bar(root, &ctx);
+        self.coffee_window(&ctx);
 
         egui::Panel::top("top").show(root, |ui| {
             ui.add_space(4.0);
@@ -1845,7 +1955,7 @@ fn device_combo(ui: &mut egui::Ui, salt: &str, devices: &[String], sel: &mut Opt
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 720.0]).with_title("guitar-fx"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 720.0]).with_min_inner_size([640.0, 420.0]).with_title("guitar-fx").with_decorations(false),
         ..Default::default()
     };
     eframe::run_native("guitar-fx", options, Box::new(|_cc| Ok(Box::new(App::new()))))
