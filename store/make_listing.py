@@ -27,8 +27,11 @@ The Band panel is a multitrack mixer on one timeline: a drum track plus bass, rh
 SEE IT THREE WAYS
 Switch the tracks between a waveform with the live picture of what each one played, real music notation (clefs, key signature, time signature, tempo and measures) and a letter view that shows the notes C D E F G A B against time with bar and beat numbers.
 
-LISTENER
-The Listener names the notes you play, finds the chord, key and tempo, and feeds the Band so it can follow your playing.
+LISTENER AND CALIBRATION
+The Listener names the notes you play, finds the chord, key and tempo, and feeds the Band so it can follow your playing. A small neural network also reads which string and fret you played, so it can name chords from several strings. In Setup you can calibrate it to your own guitar by playing a few notes.
+
+LEARNED EFFECTS
+In Setup, a neural network with memory can learn an echo, delay, flanger or chorus from audio and then run in your chain as a Learned Effect. Training runs on your computer.
 
 A CHAIN YOU CAN SEE
 Every effect is a colour-coded card with its own icon and controls. Drag cards to reorder them, bypass any of them, use the same effect more than once, and watch each one's level as you play. Parameters change live, without dropouts.
@@ -53,7 +56,9 @@ FEATURES = [
     "Five amp models, Neural Amp Modeler (.nam) captures and four built-in cabinets",
     "Own .wav impulse responses for cabinets",
     "Drag-to-reorder effect chain with colour-coded cards and per-effect level meters",
-    "Listener: names the notes, chord, key and tempo you play",
+    "Listener: names the notes, chord, key and tempo you play, and the string and fret",
+    "Setup: calibrate the string detector to your guitar by playing a few notes",
+    "Learned Effect: train an echo, delay, flanger or chorus network and use it in your chain",
     "Tuner, metronome with tap tempo, and a looper with overdub",
     "Works offline: no account, no ads, no data collected",
 ]
@@ -62,7 +67,7 @@ LICENSE = """guitar-fx is provided "as is", without warranty of any kind, expres
 Privacy: the app does not collect or transmit personal data. See https://github.com/alfu32/guitar-fx/blob/master/PRIVACY.md"""
 SHORT = "A guitar multi-effect processor with a practice band: amps, cabinets, pedals, drums, bass, guitars and organ, with live monitoring."
 RELEASE = """New Band panel: a drum track plus bass, rhythm, lead and solo guitar and organ on one timeline. Record roots with a count-in or place them, pick a style per track, record your own takes, and view the tracks as a waveform, music notation or letters.
-Save band setups in the new My bands list. New Listener window, resizable side panels, Neural Amp Modeler support."""
+Save band setups in the new My bands list. New Setup window: calibrate the string and fret detector to your guitar, and train Learned Effects (echo, delay, flanger, chorus). Calibration now works with your effects on or off and tells you when it cannot hear the guitar."""
 MINHW = ["Windows 10 version 1809 or later (x64 or ARM64)", "An audio input device (guitar audio interface or microphone) and an output device",
          "Graphics with DirectX 12 or Vulkan support", "4 GB of memory"]
 RECHW = ["USB audio interface with a guitar (Hi-Z) input", "Headphones", "A multi-core processor"]
@@ -74,6 +79,7 @@ CAPTIONS = [
     "A lead chain: compressor, hot overdrive, delay, echo and reverb, with 20+ built-in chains on the right.",
     "A modern high-gain chain with noise gate, amp, cabinet and EQ.",
     "An ambient chain with compressor, chorus, echo and a long reverb.",
+    "Setup: calibrate the string detector to your guitar, and train neural echo and flanger effects.",
 ]
 VALUES = {"Description": DESCRIPTION, "ReleaseNotes": RELEASE, "Title": "guitar-fx", "ShortTitle": "guitar-fx",
           "SortTitle": "guitar-fx", "VoiceTitle": "guitar effects", "ShortDescription": SHORT, "DevStudio": "K3D0",

@@ -1088,15 +1088,21 @@ impl eframe::App for App {
         if self.setup_open {
             let mut open = true;
             let meters = self.running.as_ref().map(|r| r.control.meters.clone());
-            egui::Window::new("Setup").open(&mut open).collapsible(false).default_width(480.0).show(&ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
-                    self.calib.show(ui, meters.as_deref());
+            let input_name = self.in_sel.map(|i| self.in_devices[i].clone()).unwrap_or_else(|| "the system default input".to_string());
+            let mut want_start = false;
+            let room = (ctx.content_rect().height() - 120.0).clamp(300.0, 900.0);
+            egui::Window::new("Setup").open(&mut open).collapsible(false).default_size([560.0, room.min(660.0)]).show(&ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    want_start = self.calib.show(ui, meters.as_deref(), &input_name);
                     ui.add_space(8.0);
                     ui.separator();
                     self.train.show(ui);
                 });
             });
             self.setup_open = open;
+            if want_start && self.running.is_none() {
+                self.start();
+            }
         }
         if self.listen_on {
             let mut open = true;

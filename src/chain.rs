@@ -471,7 +471,9 @@ impl Chain {
                 self.meters.pitch.store(f.to_bits(), Relaxed);
             }
         }
-        if let (Some(t), true) = (&mut self.listen, self.meters.listen_on.load(Relaxed)) {
+        // the Listener hears the guitar while it is listening or while a calibration note is being
+        // recorded; the tap comes before the effects, so they play no part in it
+        if let (Some(t), true) = (&mut self.listen, self.meters.listen_on.load(Relaxed) || self.meters.capturing.load(Relaxed)) {
             t.push(buf);
         }
         for (i, slot) in self.slots.iter_mut().enumerate() {
@@ -520,6 +522,47 @@ mod tests {
 
     fn spec(name: &str, raw: &str) -> Spec {
         Spec::parse(name, raw).unwrap()
+    }
+
+    /// A decaying plucked note with a few overtones, after a short silence.
+    fn pluck(secs: f32) -> Vec<f32> {
+        (0..(SR * secs) as usize)
+            .map(|n| {
+                let t = n as f32 / SR - 0.2;
+                if t < 0.0 {
+                    return 0.0;
+                }
+                (1..=5).map(|k| (-3.0 * t).exp() * 0.25 / k as f32 * (std::f32::consts::TAU * 110.0 * k as f32 * t).sin()).sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_calibration_note_is_recorded_with_effects_on_and_the_listener_off() {
+        let (mut chain, ctl) = Chain::controlled(&[spec("overdrive", "drive=0.8,level=1")], SR, 0.0, 0.0);
+        let m = ctl.meters.clone();
+        assert!(!m.listening(), "the Listener window is closed");
+        m.set_capturing(true);
+        let mut audio = pluck(1.2);
+        let mut clip = None;
+        for block in audio.chunks_mut(480) {
+            chain.process(block);
+            std::thread::sleep(std::time::Duration::from_millis(4)); // the worker thread keeps pace
+            clip = clip.or_else(|| m.take_clip());
+        }
+        for _ in 0..200 {
+            if clip.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            clip = m.take_clip();
+        }
+        let clip = clip.expect("the note should have been recorded");
+        assert!(clip.len() >= crate::tabnet::WIN, "{} samples", clip.len());
+        assert!(!m.capturing(), "the request is done once the note is in");
+        // it is the dry guitar: the overdrive would have flattened it to about 1.0
+        let peak = clip.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        assert!(peak < 0.7, "peak {peak}");
     }
 
     #[test]

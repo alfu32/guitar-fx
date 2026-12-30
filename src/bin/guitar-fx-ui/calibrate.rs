@@ -22,6 +22,8 @@ pub struct CalibUi {
     steps: usize,
     net: Arc<TabNet>,
     fft: Fft,
+    /// A note that did not look like the one asked for, kept so it can be used anyway.
+    held: Option<Vec<f32>>,
 }
 
 impl Default for CalibUi {
@@ -38,6 +40,7 @@ impl Default for CalibUi {
             steps: 1200,
             net: TabNet::shipped(),
             fft: Fft::new(),
+            held: None,
         };
         s.targets = targets(s.full);
         s
@@ -55,9 +58,33 @@ fn note_name(string: u8, fret: u8) -> String {
 }
 
 impl CalibUi {
-    pub fn show(&mut self, ui: &mut egui::Ui, meters: Option<&Meters>) {
+    /// Returns true when the user asked to start the audio.
+    pub fn show(&mut self, ui: &mut egui::Ui, meters: Option<&Meters>, input: &str) -> bool {
+        let mut want_start = false;
         ui.heading("Calibrate instrument");
         ui.label("The program reads which string and fret you play from a small neural network. It ships trained on a model of guitar strings; recording a few notes of your own guitar teaches it your instrument, and it gets much better at telling the same note apart on different strings.");
+        ui.add_space(2.0);
+        ui.weak("The audio has to be running (Start). It listens to the guitar input before any effect, so your effects can stay on or off, as you like.");
+        match meters {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(230, 170, 80), "Audio is not running.");
+                    if ui.button("Start audio").clicked() {
+                        want_start = true;
+                    }
+                });
+            }
+            Some(m) => {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Listening on: {input}"));
+                    let level = ((20.0 * m.in_peak().max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(level).desired_width(120.0).text("input"));
+                });
+                if m.in_peak() < 0.002 {
+                    ui.weak("No signal at the input yet. Check that this is the device your guitar is on (top bar, In), and pluck a string.");
+                }
+            }
+        }
         ui.add_space(4.0);
         let busy = self.job.as_ref().is_some_and(|j| !j.done.load(Relaxed));
 
@@ -69,11 +96,13 @@ impl CalibUi {
                     self.message = "Press Start so the program can hear the guitar.".into();
                 }
                 Some(m) => {
-                    if let Some(clip) = m.take_clip() {
-                        self.accept(clip);
-                    }
-                    if self.active && !m.capturing() {
-                        m.set_capturing(true);
+                    if self.held.is_none() {
+                        if let Some(clip) = m.take_clip() {
+                            self.accept(clip);
+                        }
+                        if self.active && self.held.is_none() && !m.capturing() {
+                            m.set_capturing(true);
+                        }
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
@@ -99,6 +128,26 @@ impl CalibUi {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(format!("Pluck the {} at fret {}  ({})", STRING_NAMES[s as usize], f, note_name(s, f))).size(20.0).strong());
             ui.weak("One clean note, then let it ring. It moves on by itself when it has heard it.");
+            if self.held.is_some() {
+                ui.horizontal(|ui| {
+                    if ui.button("Use it anyway").clicked() {
+                        if let Some(clip) = self.held.take() {
+                            self.keep(clip);
+                        }
+                        if let Some(m) = meters {
+                            m.set_capturing(true);
+                        }
+                    }
+                    if ui.button("Play it again").clicked() {
+                        self.held = None;
+                        if let Some(m) = meters {
+                            m.set_capturing(true);
+                        }
+                    }
+                });
+            } else if meters.is_some_and(|m| m.capturing()) {
+                ui.weak("Waiting for the note…");
+            }
             ui.add(egui::ProgressBar::new(self.idx as f32 / self.targets.len() as f32).text(format!("{} / {}", self.idx, self.targets.len())));
             ui.horizontal(|ui| {
                 if ui.button("Skip this note").clicked() {
@@ -114,8 +163,9 @@ impl CalibUi {
                 if ui.button(if self.cal.clips.is_empty() { "Start" } else { "Record more notes" }).clicked() {
                     self.idx = 0;
                     self.message.clear();
+                    self.held = None;
                     if meters.is_none() {
-                        self.message = "Press Start (top left) first so the program can hear the guitar.".into();
+                        self.message = "Audio is not running: press “Start audio” above first.".into();
                     } else {
                         self.active = true;
                         self.next(meters);
@@ -171,6 +221,7 @@ impl CalibUi {
         if !self.message.is_empty() {
             ui.label(&self.message);
         }
+        want_start
     }
 
     fn next(&mut self, meters: Option<&Meters>) {
@@ -186,12 +237,15 @@ impl CalibUi {
 
     fn stop(&mut self, meters: Option<&Meters>) {
         self.active = false;
+        self.held = None;
         if let Some(m) = meters {
             m.set_capturing(false);
         }
     }
 
-    /// A note was recorded: make sure it is the one that was asked for before keeping it.
+    /// A note was recorded: keep it if it sounds like the one that was asked for; otherwise say
+    /// what was heard and let the player decide (a guitar a little off pitch, or a net that has
+    /// not met this instrument yet, must not stop the calibration).
     fn accept(&mut self, clip: Vec<f32>) {
         let (s, f) = self.targets[self.idx.min(self.targets.len() - 1)];
         let start = (0.06 * tabnet::RATE) as usize;
@@ -205,16 +259,38 @@ impl CalibUi {
         }
         let probs = self.net.note_probs(&self.fft.features(&clip[start..start + tabnet::WIN]));
         let want = OPEN[s as usize] as usize + f as usize;
-        let p = probs.get(want - tabnet::NOTE_LO).copied().unwrap_or(0.0);
         debug_assert!(f as usize <= MAX_FRET);
-        if p < 0.2 {
-            self.message = format!("That did not sound like {}. Try the {} at fret {} again.", note_name(s, f), STRING_NAMES[s as usize], f);
+        let near = |m: usize| probs.get(m - tabnet::NOTE_LO).copied().unwrap_or(0.0);
+        if near(want) >= 0.2 {
+            self.message.clear();
+            self.keep(clip);
             return;
         }
+        let heard = probs.iter().enumerate().filter(|(_, v)| **v > 0.5).map(|(i, _)| {
+            let m = i + tabnet::NOTE_LO;
+            format!("{}{}", NOTE_NAMES[m % 12], m as i32 / 12 - 1)
+        });
+        let heard: Vec<String> = heard.collect();
+        self.message = format!(
+            "Expected {} ({} fret {}), but heard {}. Play it again, or use it anyway if it was right.",
+            note_name(s, f),
+            STRING_NAMES[s as usize],
+            f,
+            if heard.is_empty() { "no clear note".to_string() } else { heard.join(", ") }
+        );
+        self.held = Some(clip);
+    }
+
+    fn keep(&mut self, clip: Vec<f32>) {
+        let (s, f) = self.targets[self.idx.min(self.targets.len() - 1)];
         self.message.clear();
         self.cal.add(s, f, clip);
         let _ = std::fs::create_dir_all(guitar_fx_core::paths::config_dir());
         let _ = std::fs::write(tabnet::calibration_path(), self.cal.to_bytes());
         self.idx += 1;
+        if self.idx >= self.targets.len() {
+            self.active = false;
+            self.message = format!("All {} notes recorded. Press “Train on my guitar”.", self.targets.len());
+        }
     }
 }

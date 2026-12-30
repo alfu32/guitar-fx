@@ -20,8 +20,11 @@ The Band panel is a multitrack mixer on one timeline: a drum track plus bass, rh
 SEE IT THREE WAYS
 Switch the tracks between a waveform with the live picture of what each one played, real music notation (clefs, key signature, time signature, tempo and measures) and a letter view that shows the notes C D E F G A B against time with bar and beat numbers.
 
-LISTENER
-The Listener names the notes you play, finds the chord, key and tempo, and feeds the Band so it can follow your playing.
+LISTENER AND CALIBRATION
+The Listener names the notes you play, finds the chord, key and tempo, and feeds the Band so it can follow your playing. A small neural network also reads which string and fret you played, so it can name chords from several strings. In Setup you can calibrate it to your own guitar by playing a few notes.
+
+LEARNED EFFECTS
+In Setup, a neural network with memory can learn an echo, delay, flanger or chorus from audio and then run in your chain as a Learned Effect. Training runs on your computer.
 
 A CHAIN YOU CAN SEE
 Every effect is a colour-coded card with its own icon and controls. Drag cards to reorder them, bypass any of them, use the same effect more than once, and watch each one's level as you play. Parameters change live, without dropouts.
@@ -58,8 +61,11 @@ The Band panel is a multitrack mixer on one timeline: a drum track plus bass, rh
 SEE IT THREE WAYS
 Switch the tracks between a waveform with the live picture of what each one played, real music notation (clefs, key signature, time signature, tempo and measures) and a letter view that shows the notes C D E F G A B against time with bar and beat numbers.
 
-LISTENER
-The Listener names the notes you play, finds the chord, key and tempo, and feeds the Band so it can follow your playing.
+LISTENER AND CALIBRATION
+The Listener names the notes you play, finds the chord, key and tempo, and feeds the Band so it can follow your playing. A small neural network also reads which string and fret you played, so it can name chords from several strings. In Setup you can calibrate it to your own guitar by playing a few notes.
+
+LEARNED EFFECTS
+In Setup, a neural network with memory can learn an echo, delay, flanger or chorus from audio and then run in your chain as a Learned Effect. Training runs on your computer.
 
 A CHAIN YOU CAN SEE
 Every effect is a colour-coded card with its own icon and controls. Drag cards to reorder them, bypass any of them, use the same effect more than once, and watch each one's level as you play. Parameters change live, without dropouts.
@@ -96,8 +102,11 @@ The Band panel is a multitrack mixer on one timeline: a drum track plus bass, rh
 SEE IT THREE WAYS
 Switch the tracks between a waveform with the live picture of what each one played, real music notation (clefs, key signature, time signature, tempo and measures) and a letter view that shows the notes C D E F G A B against time with bar and beat numbers.
 
-LISTENER
-The Listener names the notes you play, finds the chord, key and tempo, and feeds the Band so it can follow your playing.
+LISTENER AND CALIBRATION
+The Listener names the notes you play, finds the chord, key and tempo, and feeds the Band so it can follow your playing. A small neural network also reads which string and fret you played, so it can name chords from several strings. In Setup you can calibrate it to your own guitar by playing a few notes.
+
+LEARNED EFFECTS
+In Setup, a neural network with memory can learn an echo, delay, flanger or chorus from audio and then run in your chain as a Learned Effect. Training runs on your computer.
 
 A CHAIN YOU CAN SEE
 Every effect is a colour-coded card with its own icon and controls. Drag cards to reorder them, bypass any of them, use the same effect more than once, and watch each one's level as you play. Parameters change live, without dropouts.
@@ -115,9 +124,9 @@ NOTES
 Actual latency depends on your audio interface, its Windows driver and the buffer size. A USB audio interface with a guitar (Hi-Z) input and headphones are recommended; speakers near an open microphone can cause feedback. The Listener needs single notes, and works best from about 60 Hz up.
 "
 ReleaseNotes,3,Text,"New Band panel: a drum track plus bass, rhythm, lead and solo guitar and organ on one timeline. Record roots with a count-in or place them, pick a style per track, record your own takes, and view the tracks as a waveform, music notation or letters.
-Save band setups in the new My bands list. New Listener window, resizable side panels, Neural Amp Modeler support.","New Band panel: a drum track plus bass, rhythm, lead and solo guitar and organ on one timeline. Record roots with a count-in or place them, pick a style per track, record your own takes, and view the tracks as a waveform, music notation or letters.
-Save band setups in the new My bands list. New Listener window, resizable side panels, Neural Amp Modeler support.","New Band panel: a drum track plus bass, rhythm, lead and solo guitar and organ on one timeline. Record roots with a count-in or place them, pick a style per track, record your own takes, and view the tracks as a waveform, music notation or letters.
-Save band setups in the new My bands list. New Listener window, resizable side panels, Neural Amp Modeler support."
+Save band setups in the new My bands list. New Setup window: calibrate the string and fret detector to your guitar, and train Learned Effects (echo, delay, flanger, chorus). Calibration now works with your effects on or off and tells you when it cannot hear the guitar.","New Band panel: a drum track plus bass, rhythm, lead and solo guitar and organ on one timeline. Record roots with a count-in or place them, pick a style per track, record your own takes, and view the tracks as a waveform, music notation or letters.
+Save band setups in the new My bands list. New Setup window: calibrate the string and fret detector to your guitar, and train Learned Effects (echo, delay, flanger, chorus). Calibration now works with your effects on or off and tells you when it cannot hear the guitar.","New Band panel: a drum track plus bass, rhythm, lead and solo guitar and organ on one timeline. Record roots with a count-in or place them, pick a style per track, record your own takes, and view the tracks as a waveform, music notation or letters.
+Save band setups in the new My bands list. New Setup window: calibrate the string and fret detector to your guitar, and train Learned Effects (echo, delay, flanger, chorus). Calibration now works with your effects on or off and tells you when it cannot hear the guitar."
 Title,4,Text,guitar-fx,guitar-fx,guitar-fx
 ShortTitle,5,Text,guitar-fx,guitar-fx,guitar-fx
 SortTitle,6,Text,guitar-fx,guitar-fx,guitar-fx
@@ -138,7 +147,7 @@ DesktopScreenshot3,102,Relative path (or URL to file in Partner Center),msstore/
 DesktopScreenshot4,103,Relative path (or URL to file in Partner Center),msstore/images/screenshot4.png,msstore/images/screenshot4.png,msstore/images/screenshot4.png
 DesktopScreenshot5,104,Relative path (or URL to file in Partner Center),msstore/images/screenshot5.png,msstore/images/screenshot5.png,msstore/images/screenshot5.png
 DesktopScreenshot6,105,Relative path (or URL to file in Partner Center),msstore/images/screenshot6.png,msstore/images/screenshot6.png,msstore/images/screenshot6.png
-DesktopScreenshot7,106,Relative path (or URL to file in Partner Center),,,
+DesktopScreenshot7,106,Relative path (or URL to file in Partner Center),msstore/images/screenshot7.png,msstore/images/screenshot7.png,msstore/images/screenshot7.png
 DesktopScreenshot8,107,Relative path (or URL to file in Partner Center),,,
 DesktopScreenshot9,108,Relative path (or URL to file in Partner Center),,,
 DesktopScreenshot10,109,Relative path (or URL to file in Partner Center),,,
@@ -168,7 +177,7 @@ DesktopScreenshotCaption3,152,Text,"The letter view: notes C to B against time, 
 DesktopScreenshotCaption4,153,Text,"A lead chain: compressor, hot overdrive, delay, echo and reverb, with 20+ built-in chains on the right.","A lead chain: compressor, hot overdrive, delay, echo and reverb, with 20+ built-in chains on the right.","A lead chain: compressor, hot overdrive, delay, echo and reverb, with 20+ built-in chains on the right."
 DesktopScreenshotCaption5,154,Text,"A modern high-gain chain with noise gate, amp, cabinet and EQ.","A modern high-gain chain with noise gate, amp, cabinet and EQ.","A modern high-gain chain with noise gate, amp, cabinet and EQ."
 DesktopScreenshotCaption6,155,Text,"An ambient chain with compressor, chorus, echo and a long reverb.","An ambient chain with compressor, chorus, echo and a long reverb.","An ambient chain with compressor, chorus, echo and a long reverb."
-DesktopScreenshotCaption7,156,Text,,,
+DesktopScreenshotCaption7,156,Text,"Setup: calibrate the string detector to your guitar, and train neural echo and flanger effects.","Setup: calibrate the string detector to your guitar, and train neural echo and flanger effects.","Setup: calibrate the string detector to your guitar, and train neural echo and flanger effects."
 DesktopScreenshotCaption8,157,Text,,,
 DesktopScreenshotCaption9,158,Text,,,
 DesktopScreenshotCaption10,159,Text,,,
@@ -433,11 +442,11 @@ Feature4,703,Text,Save band setups next to your saved effect chains,Save band se
 Feature5,704,Text,"Five amp models, Neural Amp Modeler (.nam) captures and four built-in cabinets","Five amp models, Neural Amp Modeler (.nam) captures and four built-in cabinets","Five amp models, Neural Amp Modeler (.nam) captures and four built-in cabinets"
 Feature6,705,Text,Own .wav impulse responses for cabinets,Own .wav impulse responses for cabinets,Own .wav impulse responses for cabinets
 Feature7,706,Text,Drag-to-reorder effect chain with colour-coded cards and per-effect level meters,Drag-to-reorder effect chain with colour-coded cards and per-effect level meters,Drag-to-reorder effect chain with colour-coded cards and per-effect level meters
-Feature8,707,Text,"Listener: names the notes, chord, key and tempo you play","Listener: names the notes, chord, key and tempo you play","Listener: names the notes, chord, key and tempo you play"
-Feature9,708,Text,"Tuner, metronome with tap tempo, and a looper with overdub","Tuner, metronome with tap tempo, and a looper with overdub","Tuner, metronome with tap tempo, and a looper with overdub"
-Feature10,709,Text,"Works offline: no account, no ads, no data collected","Works offline: no account, no ads, no data collected","Works offline: no account, no ads, no data collected"
-Feature11,710,Text,,,
-Feature12,711,Text,,,
+Feature8,707,Text,"Listener: names the notes, chord, key and tempo you play, and the string and fret","Listener: names the notes, chord, key and tempo you play, and the string and fret","Listener: names the notes, chord, key and tempo you play, and the string and fret"
+Feature9,708,Text,Setup: calibrate the string detector to your guitar by playing a few notes,Setup: calibrate the string detector to your guitar by playing a few notes,Setup: calibrate the string detector to your guitar by playing a few notes
+Feature10,709,Text,"Learned Effect: train an echo, delay, flanger or chorus network and use it in your chain","Learned Effect: train an echo, delay, flanger or chorus network and use it in your chain","Learned Effect: train an echo, delay, flanger or chorus network and use it in your chain"
+Feature11,710,Text,"Tuner, metronome with tap tempo, and a looper with overdub","Tuner, metronome with tap tempo, and a looper with overdub","Tuner, metronome with tap tempo, and a looper with overdub"
+Feature12,711,Text,"Works offline: no account, no ads, no data collected","Works offline: no account, no ads, no data collected","Works offline: no account, no ads, no data collected"
 Feature13,712,Text,,,
 Feature14,713,Text,,,
 Feature15,714,Text,,,
