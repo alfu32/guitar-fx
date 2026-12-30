@@ -925,6 +925,9 @@ pub struct Band {
     rec: Option<Rec>,
     rec_buf: Vec<(f32, u8)>,
     last_seq: u32,
+    last_chord_seq: u32,
+    /// The chord quality you played on each root (from the strings the Listener read), if any.
+    played_q: [Option<Quality>; 12],
     dirty: bool,
     key: Box<dyn Fn(u8) -> Quality + Send>,
     noise: u32,
@@ -986,6 +989,8 @@ impl Band {
             rec: None,
             rec_buf: Vec::new(),
             last_seq: 0,
+            last_chord_seq: 0,
+            played_q: [None; 12],
             dirty: true,
             key: Box::new(|_| Quality::Major),
             noise: 0x1234_5678,
@@ -1087,7 +1092,7 @@ impl Band {
             3 => Quality::Dom7,
             4 => Quality::Min7,
             5 => Quality::Power,
-            _ => (self.key)(pc),
+            _ => self.played_q[pc as usize % 12].unwrap_or_else(|| (self.key)(pc)),
         }
     }
 
@@ -1205,6 +1210,9 @@ impl Band {
                     self.dirty = true;
                     self.rec_buf.clear();
                     self.pre_note = None;
+                    if self.s.src[t as usize] == Source::Style {
+                        self.played_q = [None; 12]; // a new take defines its chords afresh
+                    }
                     self.reset_cursors();
                     self.click_beat = i64::MIN;
                     self.rec = Some(Rec::Armed(t));
@@ -1607,6 +1615,34 @@ impl Band {
         self.update_key();
     }
 
+    /// A strummed chord was read from the strings: remember its quality on its root and, while
+    /// roots are being recorded, make the root of that strum the chord's own root (the lowest
+    /// note is not always the root: C over G).
+    fn on_chord(&mut self, pc: u8, code: u8, lag: f32) {
+        let q = match code {
+            1 => Quality::Minor,
+            2 => Quality::Dom7,
+            3 => Quality::Min7,
+            4 => Quality::Power,
+            _ => Quality::Major,
+        };
+        self.played_q[pc as usize % 12] = Some(q);
+        if let Some(Rec::Recording(t)) = self.rec {
+            if self.src(t) == Source::Style {
+                let bps = self.s.bpm / 60.0;
+                let at = (self.pos as f32 - lag * bps).rem_euclid(self.loop_beats);
+                let at = self.snap(at);
+                if let Some(e) = self.rec_buf.iter_mut().find(|e| (e.0 - at).abs() < 1e-3) {
+                    e.1 = pc;
+                } else {
+                    self.rec_buf.push((at, pc));
+                    self.rec_buf.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
+                self.update_key();
+            }
+        }
+    }
+
     fn on_loop_wrap(&mut self) {
         match self.rec {
             Some(Rec::Armed(t)) => {
@@ -1667,6 +1703,12 @@ impl Band {
             if seq != self.last_seq {
                 self.last_seq = seq;
                 self.on_note(pc, lag);
+            }
+        }
+        if let Some((seq, pc, q, lag)) = heard.chord {
+            if seq != self.last_chord_seq {
+                self.last_chord_seq = seq;
+                self.on_chord(pc, q, lag);
             }
         }
         if !self.running {
@@ -2002,6 +2044,26 @@ mod tests {
         assert!((a - 55.0).abs() < 8.0, "bar 1: {a}");
         assert!((e - 41.2).abs() < 6.0, "bar 2: {e}");
         assert_eq!(m.band_events().text(Track::Bass), "A | E");
+    }
+
+    #[test]
+    fn a_strummed_chord_sets_the_quality_the_band_plays() {
+        use crate::listen::TabEvent;
+        let mut b = Band::new(SR);
+        let m = Meters::default();
+        let mut p = Player { seq: 0 };
+        b.configure({ let mut s = BandSettings { bars: 1, ..with(settings(), 2, 1.0) }; s.style[2] = 0; s });
+        b.command(BandCmd::Record(Track::Guitar), &m);
+        play(&mut b, &m, &mut p, 0.0, 2.02, &[]);
+        // a single A is heard first; the key guess alone would call it A major
+        play(&mut b, &m, &mut p, 2.02, 0.5, &[(2.0, 9)]);
+        assert_eq!(b.quality(9), Quality::Major);
+        // 0.4 s later the strings say it was A minor
+        let tab = TabEvent { seq: 1, tab: Default::default(), chord: Some((9, 1)), lag: 0.4 };
+        m.publish_analysis(&Analysis { tab: Some(tab), ..Default::default() });
+        play(&mut b, &m, &mut p, 2.52, 0.2, &[]);
+        assert_eq!(b.quality(9), Quality::Minor, "the band plays the chord quality you played");
+        assert_eq!(b.rec_buf.len(), 1, "one root for the one strum");
     }
 
     #[test]

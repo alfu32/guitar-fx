@@ -32,6 +32,7 @@ pub fn accent(effect: &str) -> Color32 {
         "amp" => (225, 175, 80),
         "cabinet" => (160, 120, 90),
         "nam" => (235, 95, 95),
+        "learned" => (120, 215, 190),
         _ => (150, 150, 150),
     };
     Color32::from_rgb(r, g, b)

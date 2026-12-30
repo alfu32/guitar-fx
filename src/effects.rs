@@ -51,6 +51,7 @@ pub fn build(spec: &Spec, sr: f32) -> Box<dyn Effect> {
         "amp" => Box::new(Amp::new(spec, sr)),
         "cabinet" => Box::new(Cabinet::new(spec, sr)),
         "nam" => Box::new(NeuralAmp::new(spec, sr)),
+        "learned" => Box::new(Learned::new(spec, sr)),
         "bitcrusher" => Box::new(Bitcrusher::new(spec)),
         "ringmod" => Box::new(RingMod::new(spec, sr)),
         "reverse" => Box::new(Reverse::new(spec, sr)),
@@ -1930,6 +1931,61 @@ impl Effect for NeuralAmp {
     live_set!();
 }
 
+/// A memory network the program has trained itself (an echo, a flanger ... see `memnet`).
+struct Learned {
+    spec: Spec,
+    runner: Option<crate::memnet::Runner>,
+    mix: f32,
+    dry: Vec<f32>,
+}
+
+/// Reads a trained network: a path, or a file inside the `networks` folder of the config directory.
+pub fn load_memnet(name: &str) -> Result<crate::memnet::Model, String> {
+    let direct = std::path::PathBuf::from(name);
+    let path = if direct.is_absolute() || direct.exists() { direct } else { crate::paths::memnet_dir().join(name) };
+    crate::memnet::Model::load(&path)
+}
+
+impl Learned {
+    fn new(spec: Spec, sr: f32) -> Self {
+        let runner = match spec.text("model") {
+            "" => None,
+            name => match load_memnet(name) {
+                Ok(m) => Some(m.runner(sr as f64)),
+                Err(e) => {
+                    eprintln!("learned: {e}; passing the signal through");
+                    None
+                }
+            },
+        };
+        let mut s = Self { spec, runner, mix: 1.0, dry: Vec::new() };
+        s.configure();
+        s
+    }
+
+    fn configure(&mut self) {
+        self.mix = self.spec.num("mix");
+    }
+}
+
+impl Effect for Learned {
+    fn process(&mut self, buf: &mut [f32]) {
+        let Some(r) = self.runner.as_mut() else { return };
+        if self.mix < 1.0 {
+            self.dry.clear();
+            self.dry.extend_from_slice(buf);
+        }
+        r.process(buf);
+        if self.mix < 1.0 {
+            for (v, d) in buf.iter_mut().zip(&self.dry) {
+                *v = d * (1.0 - self.mix) + *v * self.mix;
+            }
+        }
+    }
+
+    live_set!();
+}
+
 /// Convolves the signal with a cabinet impulse response (direct form, a few thousand
 /// taps: cheap enough for a 64-frame live buffer).
 struct Cabinet {
@@ -2391,6 +2447,29 @@ mod tests {
             chain.process(block);
         }
         out
+    }
+
+    #[test]
+    fn learned_effect_plays_a_saved_network_at_any_sample_rate() {
+        use crate::memnet::{DelayNet, Model, Tap};
+        let mut net = DelayNet::new(1);
+        net.c0 = 1.0;
+        net.g = 1.0;
+        net.a = 0.0;
+        net.taps[0] = Tap::fixed(1600.0, 0.5); // 100 ms at the training rate of 16 kHz
+        let path = std::env::temp_dir().join(format!("gfx-learned-test-{}.json", std::process::id()));
+        Model { name: "t".into(), kind: "echo".into(), sample_rate: 16000.0, accuracy_db: 0.0, net }.save(&path).unwrap();
+        let mut input = vec![0.0f32; (SR * 0.5) as usize];
+        input[0] = 1.0;
+        let out = run_chain(&[("learned", &format!("model={}", path.display()))], &input);
+        let _ = std::fs::remove_file(&path);
+        let at = (SR * 0.1) as usize; // the echo lands 100 ms later whatever the device rate
+        let peak = (at - 3..at + 3).map(|i| out[i]).fold(0.0f32, f32::max);
+        assert!((peak - 0.5).abs() < 0.05, "echo of {peak} near sample {at}");
+        assert!((out[0] - 1.0).abs() < 1e-6);
+        // an unreadable network passes the signal through
+        let out = run_chain(&[("learned", "model=no-such-network.json")], &input);
+        assert_eq!(out, input);
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub const SLOT_METERS: usize = 128;
 pub(crate) struct Heard {
     /// (sequence number, pitch class, seconds since the pick)
     pub note: Option<(u32, u8, f32)>,
+    /// (sequence number, root pitch class, quality code, seconds since the pick) of a strummed chord
+    pub chord: Option<(u32, u8, u8, f32)>,
 }
 
 pub struct Meters {
@@ -41,6 +43,11 @@ pub struct Meters {
     analysis: Mutex<Analysis>,
     heard_note: AtomicU32,
     heard_note_lag: AtomicU32,
+    heard_chord: AtomicU32,
+    heard_chord_lag: AtomicU32,
+    capturing: AtomicBool,
+    clip: Mutex<Option<Vec<f32>>>,
+    tab_model: AtomicU32,
     band_pos: AtomicU32,
     band_rec: AtomicU32,
     band_events: Mutex<BandEvents>,
@@ -68,6 +75,11 @@ impl Default for Meters {
             analysis: Mutex::default(),
             heard_note: AtomicU32::default(),
             heard_note_lag: AtomicU32::default(),
+            heard_chord: AtomicU32::default(),
+            heard_chord_lag: AtomicU32::default(),
+            capturing: AtomicBool::default(),
+            clip: Mutex::default(),
+            tab_model: AtomicU32::default(),
             band_pos: AtomicU32::default(),
             band_rec: AtomicU32::default(),
             band_events: Mutex::default(),
@@ -179,12 +191,55 @@ impl Meters {
         } else {
             self.heard_note.store(0, Relaxed);
         }
+        match a.tab.and_then(|t| t.chord.map(|c| (t.seq, c, t.lag))) {
+            Some((seq, (pc, q), lag)) => {
+                self.heard_chord_lag.store(lag.to_bits(), Relaxed);
+                self.heard_chord.store((seq & 0xffff) << 16 | 1 << 15 | (pc as u32) << 8 | q as u32, Relaxed);
+            }
+            None => self.heard_chord.store(0, Relaxed),
+        }
+    }
+
+    /// Ask the Listener to record the next single note (for calibration), or stop asking.
+    pub fn set_capturing(&self, on: bool) {
+        self.capturing.store(on, Relaxed);
+        *self.clip.lock().unwrap() = None;
+    }
+
+    pub(crate) fn set_capturing_done(&self) {
+        self.capturing.store(false, Relaxed);
+    }
+
+    pub fn capturing(&self) -> bool {
+        self.capturing.load(Relaxed)
+    }
+
+    pub(crate) fn put_clip(&self, c: Vec<f32>) {
+        *self.clip.lock().unwrap() = Some(c);
+    }
+
+    /// The note recorded for calibration, once it is complete.
+    pub fn take_clip(&self) -> Option<Vec<f32>> {
+        self.clip.lock().ok().and_then(|mut c| c.take())
+    }
+
+    /// The UI bumps this after saving a new detector; the Listener then reloads it.
+    pub fn bump_tab_model(&self) {
+        self.tab_model.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn tab_model_version(&self) -> u32 {
+        self.tab_model.load(Relaxed)
     }
 
     /// The latest single note the guitar played, readable from the audio thread without locking.
     pub(crate) fn heard(&self) -> Heard {
         let n = self.heard_note.load(Relaxed);
-        Heard { note: (n != 0).then(|| (n >> 8, (n & 0xff) as u8, f32::from_bits(self.heard_note_lag.load(Relaxed)))) }
+        let c = self.heard_chord.load(Relaxed);
+        Heard {
+            note: (n != 0).then(|| (n >> 8, (n & 0xff) as u8, f32::from_bits(self.heard_note_lag.load(Relaxed)))),
+            chord: (c != 0).then(|| (c >> 16, ((c >> 8) & 0x7f) as u8, (c & 0xff) as u8, f32::from_bits(self.heard_chord_lag.load(Relaxed)))),
+        }
     }
 
     /// Where the band is in its loop, in beats.

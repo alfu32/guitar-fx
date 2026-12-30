@@ -78,6 +78,7 @@ Each takes `name=value,name=value`; a bare number sets the first parameter (mark
 | `--eq` | mid* dB (0), low dB, high dB, mid-freq Hz (800), mid-q (0.8), lowcut Hz (20 = off), highcut Hz (20000 = off) |
 | `--amp` | gain* (0.5), model `clean`/`crunch`/`brit`/`lead`/`modern` (crunch), bass, mid, treble, presence, master (0.5 each), level (1) — modelled tube amp, 2x oversampled; put a cabinet after it |
 | `--nam` | model FILE (a `.nam` capture: a path, or a name inside the `nam` config folder), quality `full`/`lite`, input dB (0), level dB (0), normalize `on`/`off` (on), mix (1) — runs a Neural Amp Modeler capture of an amp, pedal or rig as a neural network; no added delay at 48 kHz |
+| `--learned` | model FILE (a trained memory network `.json`: a path, or a name inside the `networks` config folder), mix (1) — plays an echo or flanger the program has learned from audio; see *Training effects* |
 | `--cabinet` | cab* `1x12-open`/`2x12`/`4x12`/`1x8-vintage`, ir FILE (a `.wav` impulse response; name in the `ir` config folder or a path), trim ms (50), mix (1), level dB (0) |
 | `--octave` | sub* (0.8), dry (1), tone Hz (350) — the classic analog octave-down: a flip-flop on the note's period makes a sub tone one octave lower. No delay, a few MFLOPS. A small pitch tracker keeps it an octave down while the string rings, even when a harmonic gets louder than the fundamental. Follows one note at a time (play single notes; chords growl) |
 | `--arpeggio` | mix* (0.7), chord (major, minor, major7, minor7, sus4, power, dim, octaves, pentatonic, minor-pentatonic), pattern (up, down, bounce, random), rate (1/4, 1/8, 1/8T, 1/16, 1/16T), bpm (100), octaves 1-2, gate (0.6), swing, release ms — turns a single sustained note into an arpeggio of pitch-shifted chord tones (about 10 ms of delay; follows one note, so play single notes or the lowest note of a chord) |
@@ -93,6 +94,33 @@ The experimental and zen effects (bitcrusher, ringmod, reverse, wind, shimmer) a
 Pitch effects have two modes. `high` is the cleanest and works on chords but adds
 50+ ms. `fast` locks to the detected note period: about 10 ms, accurate on one note at a
 time (guitar down to low E), and it degrades on chords.
+
+## Training effects (UI)
+
+A WaveNet capture (the Neural Amp) only sees a few milliseconds of the past, so it can model an amp but not an
+echo. The program has its own small recurrent networks with memory: learnable delay lines in the feedback loop,
+with an optional LFO on the delay (a flanger or chorus). **Setup → Train effects** teaches one from audio alone,
+either by copying one of the built-in effects or from two recordings: a dry test signal ("Write the test signal"
+makes it) and what came back from a pedal or rig. Training runs in the background (about a minute for a flanger),
+shows the accuracy in dB below the signal, and saves the weights to `~/.config/guitar-fx/networks/`
+(`%APPDATA%\guitar-fx\networks`). Pick the result in a **Learned Effect**. The network is trained at 16 kHz and
+runs at any device rate.
+
+## Reading the strings (UI)
+
+The Listener reads which fret is held on each of the six strings from a small neural network, trained from
+scratch (`src/tabnet.rs`). A pitch network says which notes are sounding; a string network says which string plays
+each of them (a wound string and a plain string differ in how their overtones sit); a short search then gives every
+note its own string among shapes a hand can hold. The result shows as a tab in the Listener window, and the chord
+those notes spell (root and major, minor, 7th, minor 7th or power chord) goes to the Band: when you record a
+chord's root, the band plays the quality you actually played, not a guess from the key.
+
+It ships trained on a physical model of plucked strings, which names strummed chords right about 94% of the time
+and finds the pitches reliably; telling the *same* note apart on different strings is the hard part, and a model
+cannot know your guitar. **Setup → Calibrate instrument** asks you to pluck each string at a few frets (24 notes,
+or 48 for more), then fine-tunes the network on strums mixed from your own recordings, in about a minute. The
+recordings and the tuned network live in the config folder (`calibration.bin`, `tabnet.bin`); "Back to the shipped
+detector" undoes it. To regenerate the shipped network: `cargo run --release --example train_tabs 9000 src/tabnet_default.bin`.
 
 ## Practice tools (UI)
 

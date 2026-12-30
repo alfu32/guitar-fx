@@ -302,6 +302,12 @@ pub const EFFECTS: &[EffectDef] = &[
         ],
     },
     EffectDef {
+        name: "learned",
+        title: "Learned Effect",
+        primary: "model",
+        params: &[text_param("model", "", false), num("mix", 1.0, 0.0, 1.0, "", true)],
+    },
+    EffectDef {
         name: "cabinet",
         title: "Cabinet",
         primary: "cab",

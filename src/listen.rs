@@ -17,6 +17,7 @@
 
 use crate::chain::Meters;
 use crate::effects::PitchTracker;
+use crate::tabnet::{self, Tab, TabNet};
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use std::collections::VecDeque;
@@ -97,6 +98,17 @@ pub struct NoteEvent {
     pub lag: f32,
 }
 
+/// What the tab detector heard in a pluck or strum: the fret on each string, and the chord those
+/// notes spell (root pitch class and quality code: 0 major, 1 minor, 2 dominant 7th, 3 minor 7th, 4 power).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabEvent {
+    pub seq: u32,
+    pub tab: Tab,
+    pub chord: Option<(u8, u8)>,
+    /// Seconds between the pick and the moment this was published.
+    pub lag: f32,
+}
+
 /// One snapshot of what the Listener hears.
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
@@ -118,6 +130,8 @@ pub struct Analysis {
     pub chroma: [f32; 12],
     /// The latest single note played.
     pub note: Option<NoteEvent>,
+    /// The strings and frets of the latest pluck or strum.
+    pub tab: Option<TabEvent>,
 }
 
 // ---- FFT ----------------------------------------------------------------------------------
@@ -319,10 +333,35 @@ pub struct Listener {
     pitches: Vec<f32>,
     note_seq: u32,
     out: Analysis,
+    net: Arc<TabNet>,
+    tab_fft: tabnet::Fft,
+    tab_t0: Option<u64>,
+    tab_seq: u32,
+    pre: Vec<f32>,
+    pre_pos: usize,
+    cap: Option<Capture>,
+    clip: Option<Vec<f32>>,
 }
+
+/// A single note being recorded for calibration: from the pick, at the decimated rate.
+struct Capture {
+    buf: Vec<f32>,
+    started: bool,
+}
+
+/// How long after the pick the tab is read: the network was trained on a window that starts
+/// 40-80 ms after the pick and lasts 340 ms.
+const TAB_DELAY: f32 = 0.42;
+/// Length of a calibration clip, in samples at the detector's rate.
+const CLIP_LEN: usize = tabnet::WIN + (0.2 * tabnet::RATE) as usize;
+const PRE_ROLL: usize = 256;
 
 impl Listener {
     pub fn new(sr: f32) -> Self {
+        Self::with_net(sr, TabNet::current())
+    }
+
+    pub fn with_net(sr: f32, net: Arc<TabNet>) -> Self {
         let decim = ((sr / 12000.0).round() as usize).max(1);
         let sr_d = sr / decim as f32;
         Self {
@@ -362,12 +401,31 @@ impl Listener {
             pitches: Vec::new(),
             note_seq: 0,
             out: Analysis::default(),
+            net,
+            tab_fft: tabnet::Fft::new(),
+            tab_t0: None,
+            tab_seq: 0,
+            pre: vec![0.0; PRE_ROLL],
+            pre_pos: 0,
+            cap: None,
+            clip: None,
         }
     }
 
     /// Forget everything heard so far.
     pub fn reset(&mut self) {
-        *self = Self::new(self.sr_d * self.decim as f32);
+        *self = Self::with_net(self.sr_d * self.decim as f32, self.net.clone());
+    }
+
+    /// Record the next single note, from its pick, for calibration. `None` cancels.
+    pub fn capture_next_note(&mut self, on: bool) {
+        self.cap = on.then(|| Capture { buf: Vec::new(), started: false });
+        self.clip = None;
+    }
+
+    /// The note recorded since `capture_next_note`, at the detector's rate, once it is complete.
+    pub fn take_clip(&mut self) -> Option<Vec<f32>> {
+        self.clip.take()
     }
 
     pub fn analysis(&self) -> &Analysis {
@@ -392,6 +450,7 @@ impl Listener {
                 let hz = self.pt.detect();
                 self.pitch_step(hz);
             }
+            self.tab_step();
         }
     }
 
@@ -421,7 +480,43 @@ impl Listener {
         }
     }
 
+    /// Once the attack has settled, read the strings and frets of what was just played.
+    fn tab_step(&mut self) {
+        let Some(t0) = self.tab_t0 else { return };
+        let elapsed = (self.raw_n - t0) as f32 / self.sr;
+        if elapsed < TAB_DELAY {
+            return;
+        }
+        self.tab_t0 = None;
+        // the last stretch of the ring, oldest first, at the detector's rate
+        let ordered: Vec<f32> = (0..FFT_N).map(|i| self.ring[(self.wpos + i) % FFT_N]).collect();
+        let need = ((tabnet::WIN as f32 * self.sr_d / tabnet::RATE) as usize).min(FFT_N);
+        let win = resample_to_detector(&ordered[FFT_N - need..], self.sr_d);
+        if (win.iter().map(|v| v * v).sum::<f32>() / win.len() as f32) < 1e-6 {
+            return;
+        }
+        let tab = self.net.detect(&self.tab_fft.features(&win));
+        if tab.count() == 0 {
+            return;
+        }
+        self.tab_seq = self.tab_seq.wrapping_add(1);
+        self.out.tab = Some(TabEvent { seq: self.tab_seq, tab, chord: tabnet::chord_of(&tab.notes()), lag: elapsed });
+    }
+
     fn sample(&mut self, s: f32) {
+        self.pre[self.pre_pos] = s;
+        self.pre_pos = (self.pre_pos + 1) % PRE_ROLL;
+        if let Some(c) = &mut self.cap {
+            if c.started {
+                c.buf.push(s);
+                let need = (CLIP_LEN as f32 * self.sr_d / tabnet::RATE) as usize;
+                if c.buf.len() >= need {
+                    let raw = std::mem::take(&mut c.buf);
+                    self.cap = None;
+                    self.clip = Some(resample_to_detector(&raw, self.sr_d));
+                }
+            }
+        }
         self.ring[self.wpos] = s;
         self.wpos = (self.wpos + 1) % FFT_N;
         self.since_fft += 1;
@@ -538,7 +633,16 @@ impl Listener {
             self.out.onsets = self.out.onsets.wrapping_add(1);
             self.cool = 6;
             self.onset_raw = Some(self.raw_n);
+            self.tab_t0 = Some(self.raw_n);
             self.pitches.clear();
+            if let Some(c) = &mut self.cap {
+                if !c.started {
+                    // start a little before the detected onset: the pick came first
+                    let pre = (0.015 * self.sr_d) as usize;
+                    c.buf = (0..pre).map(|i| self.pre[(self.pre_pos + PRE_ROLL - pre + i) % PRE_ROLL]).collect();
+                    c.started = true;
+                }
+            }
         }
         let cap = (HISTORY_SECS * self.env_rate) as usize;
         self.onset.push_back(flux);
@@ -668,6 +772,23 @@ impl Listener {
     }
 }
 
+/// Linear resampling from the Listener's decimated rate to the rate the detector was trained at.
+fn resample_to_detector(x: &[f32], sr_d: f32) -> Vec<f32> {
+    if (sr_d - tabnet::RATE).abs() < 1.0 {
+        return x.to_vec();
+    }
+    let ratio = sr_d / tabnet::RATE;
+    let n = (x.len() as f32 / ratio) as usize;
+    (0..n)
+        .map(|i| {
+            let p = i as f32 * ratio;
+            let k = p as usize;
+            let f = p - k as f32;
+            x[k] * (1.0 - f) + x[(k + 1).min(x.len() - 1)] * f
+        })
+        .collect()
+}
+
 fn normalised(c: &[f32; 12]) -> [f32; 12] {
     let m = c.iter().cloned().fold(0.0, f32::max);
     let mut o = *c;
@@ -707,9 +828,11 @@ pub fn spawn(sr: f32, meters: Arc<Meters>) -> ListenTap {
         let mut l = Listener::new(sr);
         let mut was_on = false;
         let mut resets = meters.listener_resets();
+        let mut model = meters.tab_model_version();
+        let mut capturing = false;
         let mut buf = vec![0.0f32; 4096];
         while !flag.load(Relaxed) {
-            let on = meters.listening();
+            let on = meters.listening() || meters.capturing();
             if !on {
                 cons.clear();
                 was_on = false;
@@ -719,6 +842,14 @@ pub fn spawn(sr: f32, meters: Arc<Meters>) -> ListenTap {
             if !was_on {
                 l.reset();
                 was_on = true;
+            }
+            if meters.tab_model_version() != model {
+                model = meters.tab_model_version();
+                l.net = TabNet::current();
+            }
+            if meters.capturing() != capturing {
+                capturing = meters.capturing();
+                l.capture_next_note(capturing);
             }
             if meters.listener_resets() != resets {
                 resets = meters.listener_resets();
@@ -732,6 +863,10 @@ pub fn spawn(sr: f32, meters: Arc<Meters>) -> ListenTap {
                 continue;
             }
             l.feed(&buf[..n]);
+            if let Some(c) = l.take_clip() {
+                meters.put_clip(c);
+                meters.set_capturing_done();
+            }
             meters.publish_analysis(l.analysis());
         }
     });
@@ -939,5 +1074,51 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(heard.as_deref(), Some("C"));
+    }
+
+    /// A plucked note at the Listener's input rate, built from the detector's own string model.
+    fn strum(frets: [Option<usize>; 6], sr: f32) -> Vec<f32> {
+        let mut r = tabnet::Rng::new(77);
+        let up = (sr / tabnet::RATE) as usize;
+        let mut out = vec![0.0f32; (sr * 1.4) as usize];
+        let start = (0.3 * sr) as usize; // silence, then the strum
+        for (s, f) in frets.iter().enumerate() {
+            let Some(f) = f else { continue };
+            let note = tabnet::synth_note(s, *f, (tabnet::RATE * 1.0) as usize, &mut r);
+            let delay = start + (s as f32 * 0.012 * sr) as usize;
+            for (i, v) in note.iter().enumerate() {
+                for k in 0..up {
+                    let t = i as f32 + k as f32 / up as f32;
+                    let nxt = note.get(i + 1).copied().unwrap_or(*v);
+                    let x = v + (nxt - v) * (t - i as f32);
+                    if let Some(o) = out.get_mut(delay + i * up + k) {
+                        *o += 0.2 * x;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn reads_the_chord_from_the_strings() {
+        // open E major, A minor, D major, G major, each strummed after a pause
+        let cases: [([Option<usize>; 6], (u8, u8)); 4] = [
+            ([Some(0), Some(2), Some(2), Some(1), Some(0), Some(0)], (4, 0)),
+            ([None, Some(0), Some(2), Some(2), Some(1), Some(0)], (9, 1)),
+            ([None, None, Some(0), Some(2), Some(3), Some(2)], (2, 0)),
+            ([Some(3), Some(2), Some(0), Some(0), Some(0), Some(3)], (7, 0)),
+        ];
+        let mut right = 0;
+        for (frets, want) in cases {
+            let a = run(&strum(frets, SR), 64);
+            let got = a.tab.and_then(|t| t.chord);
+            if got == Some(want) {
+                right += 1;
+            } else {
+                eprintln!("wanted {want:?}, heard {got:?} ({:?})", a.tab.map(|t| t.tab));
+            }
+        }
+        assert!(right >= 3, "only {right} of 4 chords read right");
     }
 }

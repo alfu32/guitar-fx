@@ -82,3 +82,17 @@ pub fn nam_files() -> Vec<String> {
     v.sort();
     v
 }
+
+/// Trained memory networks (`.json`): echoes, flangers and the like the program has learned.
+pub fn memnet_dir() -> PathBuf {
+    config_dir().join("networks")
+}
+
+/// File names (without folder) of the trained networks.
+pub fn memnet_files() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(memnet_dir())
+        .map(|d| d.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.to_lowercase().ends_with(".json")).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}

@@ -6,6 +6,10 @@
 
 #[path = "guitar-fx-ui/theme.rs"]
 mod theme;
+#[path = "guitar-fx-ui/train.rs"]
+mod train;
+#[path = "guitar-fx-ui/calibrate.rs"]
+mod calibrate;
 
 use eframe::egui;
 use guitar_fx_core::notation;
@@ -70,6 +74,9 @@ struct ScoreTex {
 
 struct App {
     coffee_open: bool,
+    setup_open: bool,
+    train: train::TrainUi,
+    calib: calibrate::CalibUi,
     coffee_qr: Option<egui::TextureHandle>,
     chain: Vec<Fx>,
     next_id: u64,
@@ -141,6 +148,9 @@ impl App {
             band_name: "my-band".into(),
             band_view: BandView::Wave,
             coffee_open: false,
+            setup_open: false,
+            train: train::TrainUi::default(),
+            calib: calibrate::CalibUi::default(),
             coffee_qr: None,
             score_cache: Default::default(),
             band_cache: None,
@@ -672,6 +682,25 @@ fn param_widget(ui: &mut egui::Ui, salt: &str, spec: &mut Spec, pi: usize) -> bo
                     spec.values[pi] = Value::Text(chosen);
                     changed = true;
                 }
+            } else if spec.def.name == "learned" {
+                let files = paths::memnet_files();
+                let mut chosen = t;
+                egui::ComboBox::from_id_salt(format!("{salt}-net"))
+                    .width(190.0)
+                    .selected_text(if t.is_empty() { "(none)" } else { t.trim_end_matches(".json") })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut chosen, "", "(none)");
+                        for f in &files {
+                            let name = guitar_fx_core::params::intern(f);
+                            ui.selectable_value(&mut chosen, name, f.trim_end_matches(".json"));
+                        }
+                        ui.separator();
+                        ui.weak("Train one in Setup → Train effects");
+                    });
+                if chosen != t {
+                    spec.values[pi] = Value::Text(chosen);
+                    changed = true;
+                }
             } else {
                 ui.label(if t.is_empty() { "(none)" } else { t });
             }
@@ -971,6 +1000,9 @@ impl eframe::App for App {
                     self.listen_on = !self.listen_on;
                     self.sync_listening();
                 }
+                if ui.selectable_label(self.setup_open, "Setup").on_hover_text("Calibrate the string detector to your guitar and train effects").clicked() {
+                    self.setup_open = !self.setup_open;
+                }
                 if ui.selectable_label(self.band.on, "Band").on_hover_text("A drummer and a bassist that follow your playing").clicked() {
                     self.band_open = !self.band_open;
                 }
@@ -1053,6 +1085,19 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
+        if self.setup_open {
+            let mut open = true;
+            let meters = self.running.as_ref().map(|r| r.control.meters.clone());
+            egui::Window::new("Setup").open(&mut open).collapsible(false).default_width(480.0).show(&ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                    self.calib.show(ui, meters.as_deref());
+                    ui.add_space(8.0);
+                    ui.separator();
+                    self.train.show(ui);
+                });
+            });
+            self.setup_open = open;
+        }
         if self.listen_on {
             let mut open = true;
             let a = self.running.as_ref().map(|r| r.control.meters.analysis()).unwrap_or_default();
@@ -1089,6 +1134,29 @@ impl eframe::App for App {
                     });
                 });
                 ui.add_space(6.0);
+                // the strings and frets of the last pluck or strum, as a tab
+                ui.weak("Strings (last pluck or strum)");
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(300.0, 84.0), egui::Sense::hover());
+                let p = ui.painter_at(rect);
+                let names = ["e", "B", "G", "D", "A", "E"];
+                for (row, name) in names.iter().enumerate() {
+                    let y = rect.top() + 8.0 + row as f32 * 13.0;
+                    p.line_segment([egui::pos2(rect.left() + 18.0, y), egui::pos2(rect.right() - 4.0, y)], egui::Stroke::new(1.0, egui::Color32::from_gray(90)));
+                    p.text(egui::pos2(rect.left() + 4.0, y), egui::Align2::LEFT_CENTER, *name, egui::FontId::monospace(11.0), dim);
+                    // frets are stored low string first; the tab shows the high string on top
+                    if let Some(f) = a.tab.and_then(|t| t.tab.frets[5 - row]) {
+                        let c = egui::pos2(rect.left() + 160.0, y);
+                        p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(22.0, 12.0)), 3.0, egui::Color32::from_rgb(30, 60, 90));
+                        p.text(c, egui::Align2::CENTER_CENTER, f.to_string(), egui::FontId::monospace(12.0), egui::Color32::from_rgb(160, 220, 255));
+                    }
+                }
+                if let Some(t) = a.tab {
+                    if let Some((pc, q)) = t.chord {
+                        let suffix = ["", "m", "7", "m7", "5"][q as usize % 5];
+                        ui.label(format!("from the strings: {}{}", listen::NOTE_NAMES[pc as usize % 12], suffix));
+                    }
+                }
+                ui.add_space(4.0);
                 if ui.button("Forget what I played").on_hover_text("Start listening afresh: key, tempo and chord").clicked() {
                     if let Some(r) = &self.running {
                         r.control.meters.reset_listener();
