@@ -354,8 +354,9 @@ struct Capture {
 /// How long after the pick the tab is read: the network was trained on a window that starts
 /// 40-80 ms after the pick and lasts 340 ms.
 const TAB_DELAY: f32 = 0.42;
-/// Length of a calibration clip, in samples at the detector's rate.
-const CLIP_LEN: usize = tabnet::WIN + (0.2 * tabnet::RATE) as usize;
+/// Length of a calibration clip, in samples at the detector's rate: longer than the stretch the
+/// detector reads, so the player can slide that stretch over the cleanest part.
+const CLIP_LEN: usize = (1.4 * tabnet::RATE) as usize;
 const PRE_ROLL: usize = 256;
 
 impl Listener {

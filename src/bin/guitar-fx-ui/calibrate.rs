@@ -18,6 +18,8 @@ const SHOWN: usize = 14;
 /// A recording under review, with what the detector makes of it.
 struct Shown {
     clip: Vec<f32>,
+    /// Where the stretch the detector reads (and training uses) starts, in samples of `clip`.
+    win: usize,
     verdict: String,
     matches: bool,
     usable: bool,
@@ -86,6 +88,21 @@ fn targets(full: bool) -> Vec<(u8, u8)> {
 fn note_name(string: u8, fret: u8) -> String {
     let m = OPEN[string as usize] + fret;
     format!("{}{}", NOTE_NAMES[(m % 12) as usize], m as i32 / 12 - 1)
+}
+
+/// Samples before the analysed stretch in a stored recording.
+fn lead() -> usize {
+    (0.06 * tabnet::RATE) as usize
+}
+
+/// The recording as it is stored: the chosen stretch placed where training expects it.
+fn trimmed(sh: &Shown) -> Vec<f32> {
+    let want = lead() + tabnet::WIN + (0.2 * tabnet::RATE) as usize;
+    let from = sh.win.saturating_sub(lead());
+    let mut v = vec![0.0; lead().saturating_sub(sh.win)];
+    let room = want - v.len();
+    v.extend(sh.clip.iter().skip(from).take(room));
+    v
 }
 
 const GREEN: egui::Color32 = egui::Color32::from_rgb(90, 200, 120);
@@ -235,18 +252,30 @@ impl CalibUi {
     }
 
     fn analyse(&self, s: u8, f: u8, clip: Vec<f32>) -> Shown {
-        let start = (0.06 * tabnet::RATE) as usize;
-        let rms = (clip.iter().map(|v| v * v).sum::<f32>() / clip.len().max(1) as f32).sqrt();
         let n = 240;
         let step = (clip.len() / n).max(1);
         let wave = clip.chunks(step).map(|c| (c.iter().cloned().fold(0.0f32, f32::min), c.iter().cloned().fold(0.0f32, f32::max))).collect();
-        if clip.len() < start + tabnet::WIN || rms < 0.002 {
-            let verdict = if rms < 0.002 { "Hardly any sound was recorded." } else { "The recording is too short." };
-            return Shown { clip, verdict: verdict.into(), matches: false, usable: false, wave };
+        let mut sh = Shown { clip, win: lead(), verdict: String::new(), matches: false, usable: false, wave };
+        self.rejudge(s, f, &mut sh);
+        sh
+    }
+
+    /// What the detector makes of the chosen stretch.
+    fn rejudge(&self, s: u8, f: u8, sh: &mut Shown) {
+        let rms = (sh.clip.iter().map(|v| v * v).sum::<f32>() / sh.clip.len().max(1) as f32).sqrt();
+        sh.matches = false;
+        sh.usable = false;
+        if rms < 0.002 {
+            sh.verdict = "Hardly any sound was recorded.".into();
+            return;
         }
-        let probs = self.net.note_probs(&self.fft.features(&clip[start..start + tabnet::WIN]));
+        let Some(window) = sh.clip.get(sh.win..sh.win + tabnet::WIN) else {
+            sh.verdict = "The chosen stretch runs past the end of the recording.".into();
+            return;
+        };
+        let probs = self.net.note_probs(&self.fft.features(window));
         let want = OPEN[s as usize] as usize + f as usize;
-        let matches = probs.get(want - tabnet::NOTE_LO).copied().unwrap_or(0.0) >= 0.2;
+        sh.matches = want.checked_sub(tabnet::NOTE_LO).and_then(|i| probs.get(i)).copied().unwrap_or(0.0) >= 0.2;
         let heard: Vec<String> = probs
             .iter()
             .enumerate()
@@ -257,14 +286,14 @@ impl CalibUi {
             })
             .collect();
         let heard = if heard.is_empty() { "no clear note".to_string() } else { heard.join(", ") };
-        let verdict = if matches { format!("Sounds like {}.", note_name(s, f)) } else { format!("Expected {}, but it sounds like {heard}.", note_name(s, f)) };
-        Shown { clip, verdict, matches, usable: true, wave }
+        sh.verdict = if sh.matches { format!("Sounds like {}.", note_name(s, f)) } else { format!("Expected {}, but it sounds like {heard}.", note_name(s, f)) };
+        sh.usable = true;
     }
 
     fn keep(&mut self, meters: Option<&Meters>) {
         let Some(p) = self.pending.take() else { return };
         let (s, f) = self.sel;
-        self.cal.set(s, f, p.clip);
+        self.cal.set(s, f, trimmed(&p));
         let _ = std::fs::create_dir_all(guitar_fx_core::paths::config_dir());
         let _ = std::fs::write(tabnet::calibration_path(), self.cal.to_bytes());
         self.stored = None;
@@ -349,23 +378,49 @@ impl CalibUi {
         }
     }
 
-    fn wave(&self, ui: &mut egui::Ui, shown: Option<&Shown>) {
-        let (resp, p) = ui.allocate_painter(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
+    /// The recording, with the stretch the detector reads shaded: drag it (or click) to slide it over
+    /// the cleanest part. Returns true when it moved.
+    fn wave(ui: &mut egui::Ui, shown: Option<&mut Shown>) -> bool {
+        let (resp, p) = ui.allocate_painter(egui::vec2(ui.available_width(), 72.0), egui::Sense::click_and_drag());
         let r = resp.rect;
         p.rect_filled(r, 3.0, egui::Color32::from_rgb(24, 24, 28));
         p.line_segment([egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)], egui::Stroke::new(1.0, egui::Color32::from_gray(60)));
-        let Some(sh) = shown else { return };
+        let Some(sh) = shown else { return false };
+        let len = sh.clip.len().max(1) as f32;
+        let to_x = |i: usize| r.left() + r.width() * i as f32 / len;
+        let mut moved = false;
+        let max_win = sh.clip.len().saturating_sub(tabnet::WIN);
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if resp.dragged() || resp.clicked() {
+                let centre = ((pos.x - r.left()) / r.width() * len) as isize;
+                let want = if resp.clicked() { centre - tabnet::WIN as isize / 2 } else { sh.win as isize + (resp.drag_delta().x / r.width() * len) as isize };
+                let win = want.clamp(0, max_win as isize) as usize;
+                if win != sh.win {
+                    sh.win = win;
+                    moved = true;
+                }
+            }
+        }
         let peak = sh.wave.iter().fold(0.05f32, |m, (a, b)| m.max(a.abs()).max(b.abs()));
         let n = sh.wave.len().max(1) as f32;
-        // the part the detector analyses
-        let x0 = r.left() + r.width() * (0.06 * tabnet::RATE) / sh.clip.len().max(1) as f32;
-        let x1 = r.left() + r.width() * (0.06 * tabnet::RATE + tabnet::WIN as f32) / sh.clip.len().max(1) as f32;
-        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, r.top()), egui::pos2(x1.min(r.right()), r.bottom())), 0.0, egui::Color32::from_rgba_unmultiplied(240, 170, 60, 28));
+        let (x0, x1) = (to_x(sh.win), to_x(sh.win + tabnet::WIN).min(r.right()));
+        let hot = resp.hovered() || resp.dragged();
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, r.top()), egui::pos2(x1, r.bottom())), 0.0, egui::Color32::from_rgba_unmultiplied(240, 170, 60, if hot { 55 } else { 34 }));
         for (i, (lo, hi)) in sh.wave.iter().enumerate() {
             let x = r.left() + r.width() * (i as f32 + 0.5) / n;
             let h = r.height() * 0.48 / peak;
             p.line_segment([egui::pos2(x, r.center().y - hi * h), egui::pos2(x, r.center().y - lo * h - 0.5)], egui::Stroke::new(1.5, GREEN));
         }
+        // handles at both ends of the stretch
+        for x in [x0, x1] {
+            p.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], egui::Stroke::new(2.0, AMBER));
+            p.rect_filled(egui::Rect::from_center_size(egui::pos2(x, r.center().y), egui::vec2(7.0, 24.0)), 2.0, AMBER);
+        }
+        if hot {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        resp.on_hover_text("Drag the amber part (or click) to choose which stretch of the note is used: about a third of a second");
+        moved
     }
 
     /// Returns true when the user asked to start the audio.
@@ -373,7 +428,7 @@ impl CalibUi {
         let mut want_start = false;
         ui.heading("Calibrate instrument");
         ui.label("The program reads which string and fret you play from a small neural network. It ships trained on a model of guitar strings; recording a few notes of your own guitar teaches it your instrument.");
-        ui.weak("Click a spot on the fretboard, pluck that note once, then look at the recording: keep it if it is a clean note, or record it again. Nothing is saved until you press Keep. Green = recorded, amber ring = suggested, red = waiting for your pluck.");
+        ui.weak("Click a spot on the fretboard, pluck that note once, then look at the recording: slide the amber part over the cleanest stretch of the note (drag it, or click), and keep it if it is a good note, or record it again. Nothing is saved until you press Keep. Green = recorded, amber ring = suggested, red = waiting for your pluck.");
         match meters {
             None => {
                 ui.horizontal(|ui| {
@@ -435,9 +490,24 @@ impl CalibUi {
         if self.stored.as_ref().map(|x| x.0) != Some(self.sel) {
             self.stored = self.cal.get(s, f).cloned().map(|c| (self.sel, self.analyse(s, f, c)));
         }
+        // the waveform: the stretch the detector reads can be slid along it
+        let moved = if let Some(p) = self.pending.as_mut() {
+            Self::wave(ui, Some(p))
+        } else if let Some((_, sh)) = self.stored.as_mut().filter(|x| x.0 == self.sel) {
+            Self::wave(ui, Some(sh))
+        } else {
+            Self::wave(ui, None)
+        };
+        if moved {
+            if let Some(mut p) = self.pending.take() {
+                self.rejudge(s, f, &mut p);
+                self.pending = Some(p);
+            } else if let Some((k, mut sh)) = self.stored.take() {
+                self.rejudge(s, f, &mut sh);
+                self.stored = Some((k, sh));
+            }
+        }
         let stored_shown = self.stored.as_ref().filter(|x| x.0 == self.sel).map(|x| &x.1);
-        let shown = self.pending.as_ref().or(stored_shown);
-        self.wave(ui, shown);
         let status = if let Some(p) = &self.pending {
             format!("Just recorded. {}", p.verdict)
         } else if self.armed {
@@ -456,12 +526,14 @@ impl CalibUi {
         let has_pending = self.pending.is_some();
         let has_stored = stored_shown.is_some();
         let usable = self.pending.as_ref().is_some_and(|p| p.usable);
+        let cut_moved = !has_pending && stored_shown.is_some_and(|sh| sh.usable && sh.win != lead());
         let armed = self.armed;
         let mut nav = 0;
         let mut do_keep = false;
         let mut do_arm = false;
         let mut do_cancel = false;
         let mut do_delete = false;
+        let mut do_cut = false;
         ui.horizontal(|ui| {
             if ui.add_enabled(usable, egui::Button::new("Keep")).clicked() {
                 do_keep = true;
@@ -473,10 +545,14 @@ impl CalibUi {
             if ui.add_enabled(armed, egui::Button::new("Cancel")).clicked() {
                 do_cancel = true;
             }
+            if ui.add_enabled(cut_moved, egui::Button::new("Apply cut")).on_hover_text("Store the recording cut to the stretch you chose").clicked() {
+                do_cut = true;
+            }
             if ui.add_enabled(!has_pending && has_stored, egui::Button::new("Delete")).clicked() {
                 do_delete = true;
             }
-            ui.separator();
+        });
+        ui.horizontal(|ui| {
             if ui.button("◀ Previous").clicked() {
                 nav = -1;
             }
@@ -495,6 +571,12 @@ impl CalibUi {
         }
         if do_cancel {
             self.disarm(meters);
+        }
+        if do_cut {
+            if let Some((_, sh)) = self.stored.take() {
+                self.cal.set(s, f, trimmed(&sh));
+                let _ = std::fs::write(tabnet::calibration_path(), self.cal.to_bytes());
+            }
         }
         if do_delete {
             self.cal.remove(s, f);
@@ -555,5 +637,63 @@ impl CalibUi {
         // always one reserved line, so a message appearing never pushes the panel around
         ui.label(if self.message.is_empty() { " " } else { &self.message });
         want_start
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guitar_fx_core::tabnet::{synth_note, Rng, STRINGS, WIN};
+
+    fn frame(ui: &mut CalibUi, m: &Meters) {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |u| {
+            ui.show(u, Some(m), "test input");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Any spot on the board, suggested or not, can be selected, recorded, kept, shown and trained on.
+    #[test]
+    fn every_spot_on_the_board_can_be_recorded_and_trained_on() {
+        let dir = std::env::temp_dir().join(format!("gfx-calib-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: this is the only test in this binary, so nothing else reads the environment meanwhile
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+        let m = Meters::default();
+        let mut ui = CalibUi::default();
+        let mut r = Rng::new(3);
+        for s in 0..STRINGS as u8 {
+            for f in 0..=SHOWN as u8 {
+                ui.select((s, f), Some(&m));
+                let clip = synth_note(s as usize, f as usize, WIN + (0.3 * tabnet::RATE) as usize, &mut r);
+                ui.pending = Some(ui.analyse(s, f, clip));
+                frame(&mut ui, &m);
+                ui.keep(Some(&m));
+                frame(&mut ui, &m);
+            }
+        }
+        // sliding the stretch along a recording stores what starts there
+        let long: Vec<f32> = (0..16_000).map(|i| i as f32 / 16_000.0).collect();
+        ui.select((2, 3), Some(&m));
+        let mut sh = ui.analyse(2, 3, long.clone());
+        sh.win = lead() + 700;
+        let kept = trimmed(&sh);
+        assert_eq!(kept[0], long[700], "the chosen start becomes the start of the stored note");
+        assert_eq!(kept.len(), lead() + tabnet::WIN + (0.2 * tabnet::RATE) as usize);
+        sh.win = 100; // earlier than the usual lead-in: padded with silence
+        let kept = trimmed(&sh);
+        assert_eq!(kept[lead() - 100], long[0]);
+        assert!(kept[..lead() - 100].iter().all(|v| *v == 0.0));
+        for _ in 0..3 {
+            ui.step(1, Some(&m));
+            ui.step(-1, Some(&m));
+            frame(&mut ui, &m);
+        }
+        assert!(ui.cal.get(5, 1).is_some() && ui.cal.get(0, 14).is_some());
+        let p = Progress::default();
+        let (_, pct) = trainer::calibrate_net(&ui.cal, 6, &p).expect("trains on every spot");
+        assert!(pct >= 0.0);
     }
 }

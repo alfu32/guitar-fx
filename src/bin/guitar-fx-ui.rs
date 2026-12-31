@@ -134,6 +134,8 @@ struct App {
     /// The reserved drop slots (one before every card and one after the last), from the last frame.
     gap_rects: Vec<egui::Rect>,
     layout: ChainLayout,
+    /// Natural height of each card's content, to make them equal in the row and grid layouts.
+    card_nat: Vec<f32>,
     dragging: Option<usize>,
     last_hist: Instant,
     metro_on: bool,
@@ -191,6 +193,7 @@ impl App {
             shown_out: 0.0,
             gap_rects: Vec::new(),
             layout: ChainLayout::load(),
+            card_nat: Vec::new(),
             dragging: None,
             last_hist: Instant::now(),
             metro_on: false,
@@ -339,7 +342,10 @@ impl App {
     }
 
     /// One effect card: grip, switch, title, level and its controls.
-    fn draw_card(&mut self, ui: &mut egui::Ui, i: usize, drop_slot: Option<usize>, acts: &mut Vec<Act>, drag_now: &mut Option<usize>, drop_at: &mut Option<(usize, usize)>) {
+    fn draw_card(&mut self, ui: &mut egui::Ui, i: usize, min_h: Option<f32>, drop_slot: Option<usize>, acts: &mut Vec<Act>, drag_now: &mut Option<usize>, drop_at: &mut Option<(usize, usize)>) {
+        if self.card_nat.len() <= i {
+            self.card_nat.resize(i + 1, 0.0);
+        }
         let (id, title) = (self.chain[i].id, self.chain[i].spec.def.title);
         let color = theme::accent(self.chain[i].spec.def.name);
         let dim = self.chain[i].bypass;
@@ -409,6 +415,12 @@ impl App {
                         }
                     });
                 });
+                // cards side by side are all as tall as the tallest, so the rows and columns line up
+                self.card_nat[i] = ui.min_rect().height();
+                if let Some(h) = min_h {
+                    // fill down to the tallest card (the space is added below what the card needs)
+                    ui.allocate_space(egui::vec2(0.0, (h - self.card_nat[i]).max(0.0)));
+                }
             });
         let r = card.response.rect;
         ui.painter().rect_filled(
@@ -419,9 +431,9 @@ impl App {
     }
 
     /// The drop target before card `i`: a thin bar between cards, lit while a card is held over it.
-    fn draw_gap(&self, ui: &mut egui::Ui, i: usize, layout: ChainLayout, drop_slot: Option<usize>) -> egui::Rect {
+    fn draw_gap(&self, ui: &mut egui::Ui, i: usize, layout: ChainLayout, gap_h: f32, drop_slot: Option<usize>) -> egui::Rect {
         let dragged_color = self.dragging.map(|d| theme::accent(self.chain[d.min(self.chain.len() - 1)].spec.def.name));
-        let size = if layout == ChainLayout::Column { egui::vec2(ui.available_width(), GAP) } else { egui::vec2(GAP, 150.0) };
+        let size = if layout == ChainLayout::Column { egui::vec2(ui.available_width(), GAP) } else { egui::vec2(GAP, gap_h) };
         let (slot, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         if let (Some(c), true) = (dragged_color, drop_slot == Some(i)) {
             let inner = if layout == ChainLayout::Column { slot.shrink2(egui::vec2(0.0, 1.0)) } else { slot.shrink2(egui::vec2(1.0, 0.0)) };
@@ -1515,6 +1527,8 @@ impl eframe::App for App {
             let running = self.running.is_some();
             let bpb = RHYTHMS[b.rhythm.min(RHYTHMS.len() - 1)].beats.max(1) as f32;
             let loop_beats = (b.bars as f32 * bpb).max(1.0);
+            // a take of your own playing has a fixed-size buffer
+            let too_long_for_take = loop_beats * 60.0 / b.bpm.max(1.0) > guitar_fx_core::band::MAX_TAKE_SECS;
             let mut pick = self.band_pick;
             let mut view = self.band_view;
             let score_cache = &mut self.score_cache;
@@ -1550,7 +1564,7 @@ impl eframe::App for App {
                         cmds.push(BandCmd::Restart);
                     }
                     ui.add(egui::DragValue::new(&mut b.bpm).range(40.0..=240.0).suffix(" bpm"));
-                    ui.add(egui::DragValue::new(&mut b.bars).range(1..=8).suffix(" bars"));
+                    ui.add(egui::DragValue::new(&mut b.bars).range(1..=guitar_fx_core::band::MAX_BARS).suffix(" bars"));
                     ui.add(egui::DragValue::new(&mut b.count_in).range(0..=4).suffix(" bar count-in")).on_hover_text("Bars of click before a recording starts");
                     ui.label("Drum loop");
                     egui::ComboBox::from_id_salt("rhythm").width(170.0).selected_text(RHYTHMS[b.rhythm.min(RHYTHMS.len() - 1)].name).show_ui(ui, |ui| {
@@ -1711,8 +1725,8 @@ impl eframe::App for App {
                                         cmds.push(BandCmd::CancelRecord);
                                     }
                                 } else if ui
-                                    .add_enabled(running, egui::Button::new(if audio { "● Record take" } else { "● Record roots" }))
-                                    .on_disabled_hover_text("Press Start (top left) first: the band and the recording need the audio running")
+                                    .add_enabled(running && !(audio && too_long_for_take), egui::Button::new(if audio { "● Record take" } else { "● Record roots" }))
+                                    .on_disabled_hover_text(if running { "A take of your own playing can cover about 49 seconds: use fewer bars or a faster tempo (roots have no limit)" } else { "Press Start (top left) first: the band and the recording need the audio running" })
                                     .on_hover_text(if audio { "Starts at the top of the loop: play your part once through" } else { "Starts at the top of the loop: play each chord's root note where it changes (or click the lane to place them)" })
                                     .clicked()
                                 {
@@ -2029,13 +2043,14 @@ impl eframe::App for App {
                     ctx.request_repaint();
                 }
                 let card = |this: &mut Self, ui: &mut egui::Ui, i: usize, new_gaps: &mut Vec<egui::Rect>, acts: &mut Vec<Act>, drag_now: &mut Option<usize>, drop_at: &mut Option<(usize, usize)>| {
-                    new_gaps.push(this.draw_gap(ui, i, layout, drop_slot));
+                    let tallest = this.card_nat.iter().take(n).cloned().fold(0.0f32, f32::max);
+                    new_gaps.push(this.draw_gap(ui, i, layout, if tallest > 0.0 { tallest + 18.0 } else { 150.0 }, drop_slot));
                     if i < n {
                         if layout == ChainLayout::Column {
-                            this.draw_card(ui, i, drop_slot, acts, drag_now, drop_at);
+                            this.draw_card(ui, i, None, drop_slot, acts, drag_now, drop_at);
                         } else {
                             ui.allocate_ui_with_layout(egui::vec2(CARD_W, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                                this.draw_card(ui, i, drop_slot, acts, drag_now, drop_at);
+                                this.draw_card(ui, i, (tallest > 0.0).then_some(tallest), drop_slot, acts, drag_now, drop_at);
                             });
                         }
                     }
@@ -2134,7 +2149,19 @@ fn device_combo(ui: &mut egui::Ui, salt: &str, devices: &[String], sel: &mut Opt
     });
 }
 
+/// A crash leaves its message (and where it happened) in `crash.log` in the config folder.
+fn log_crashes() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = format!("guitar-fx {} crashed: {info}\n{}\n", env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
+        let _ = std::fs::create_dir_all(config_dir());
+        let _ = std::fs::write(config_dir().join("crash.log"), text);
+        previous(info);
+    }));
+}
+
 fn main() -> eframe::Result {
+    log_crashes();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 720.0]).with_min_inner_size([640.0, 420.0]).with_title("guitar-fx").with_decorations(false),
         ..Default::default()

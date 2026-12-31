@@ -120,7 +120,8 @@ chord's root, the band plays the quality you actually played, not a guess from t
 It ships trained on a physical model of plucked strings, which names strummed chords right about 94% of the time
 and finds the pitches reliably; telling the *same* note apart on different strings is the hard part, and a model
 cannot know your guitar. **Setup → Calibrate instrument** shows a fretboard: click a spot, pluck that note once, look at the
-recording (waveform, and what the detector hears) and press Keep, or Record again. Nothing is stored until you keep
+recording (waveform, and what the detector hears), slide the amber stretch the detector reads over the cleanest part of
+the note, and press Keep, or Record again. Nothing is stored until you keep
 it, and you can go back to any spot to redo or delete it (green = recorded, amber ring = suggested; 24 notes suggested,
 or 48 for more). It then fine-tunes the network on strums mixed from your own recordings, in about a minute. The
 recordings and the tuned network belong to an *instrument* (a calibration profile): keep as many as you like (one per

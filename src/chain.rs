@@ -543,7 +543,7 @@ mod tests {
         let m = ctl.meters.clone();
         assert!(!m.listening(), "the Listener window is closed");
         m.set_capturing(true);
-        let mut audio = pluck(1.2);
+        let mut audio = pluck(2.2);
         let mut clip = None;
         for block in audio.chunks_mut(480) {
             chain.process(block);
@@ -573,7 +573,7 @@ mod tests {
         m.set_capturing(true);
         for k in 0..3 {
             // each note is softer than the one before, like an open low E then a fretted A
-            let mut audio = pluck(1.2);
+            let mut audio = pluck(2.2);
             audio.iter_mut().for_each(|v| *v *= 0.35f32.powi(k));
             let mut clip = None;
             for block in audio.chunks_mut(480) {

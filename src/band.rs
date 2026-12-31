@@ -257,6 +257,11 @@ impl Track {
     }
 }
 
+/// Longest loop the band offers, in bars.
+pub const MAX_BARS: u32 = 32;
+/// Longest loop, in seconds, that a take of your own playing can cover.
+pub const MAX_TAKE_SECS: f32 = 49.0;
+
 /// Mixer arrays are indexed 0 = drums, then the `Track` numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BandSettings {
@@ -870,7 +875,7 @@ impl BandSetup {
             return Err("not a band setup".into());
         }
         s.rhythm = s.rhythm.min(RHYTHMS.len() - 1);
-        s.bars = s.bars.clamp(1, 8);
+        s.bars = s.bars.clamp(1, MAX_BARS);
         s.bpm = s.bpm.clamp(40.0, 240.0);
         s.on = false;
         if !explicit_drums {
@@ -962,7 +967,7 @@ pub struct Band {
 impl Band {
     pub fn new(sr: f32) -> Self {
         let cap = (sr / 55.0) as usize + 8;
-        let clip_cap = (sr * 49.0) as usize;
+        let clip_cap = (sr * MAX_TAKE_SECS) as usize;
         let mut b = Self {
             sr,
             grid: grid_of(&RHYTHMS[0]),
@@ -1034,7 +1039,7 @@ impl Band {
     fn rebuild(&mut self) {
         let r = &RHYTHMS[self.s.rhythm.min(RHYTHMS.len() - 1)];
         self.bpb = r.beats;
-        self.loop_beats = (self.s.bars.clamp(1, 8) * r.beats) as f32;
+        self.loop_beats = (self.s.bars.clamp(1, MAX_BARS) * r.beats) as f32;
         let step = r.beats as f32 / self.grid.steps as f32;
         let mut d: Vec<(f32, Drum, f32)> = Vec::new();
         for (row, kind) in [Drum::Kick, Drum::Snare, Drum::Hat, Drum::Open, Drum::Rim, Drum::Ride].into_iter().enumerate() {
@@ -1098,7 +1103,7 @@ impl Band {
 
     pub fn configure(&mut self, s: BandSettings) {
         let old = self.s;
-        self.s = BandSettings { rhythm: s.rhythm.min(RHYTHMS.len() - 1), bars: s.bars.clamp(1, 8), bpm: s.bpm.clamp(40.0, 240.0), ..s };
+        self.s = BandSettings { rhythm: s.rhythm.min(RHYTHMS.len() - 1), bars: s.bars.clamp(1, MAX_BARS), bpm: s.bpm.clamp(40.0, 240.0), ..s };
         let bpb_before = self.bpb;
         if old.rhythm != self.s.rhythm {
             self.grid = grid_of(&RHYTHMS[self.s.rhythm]);
@@ -1199,7 +1204,10 @@ impl Band {
         match c {
             BandCmd::Settings(s) => self.configure(s),
             BandCmd::Record(t) => {
-                if self.running {
+                // a take of your own playing has to fit its buffer; a longer loop can only hold roots
+                let secs = self.loop_beats as f64 * 60.0 / self.s.bpm as f64;
+                let too_long = self.s.src[t as usize] == Source::Audio && secs > MAX_TAKE_SECS as f64;
+                if self.running && !too_long {
                     // the previous take goes, the loop goes back to the start, a count-in follows
                     let p = &mut self.parts[t.ix()];
                     match self.s.src[t as usize] {
@@ -2044,6 +2052,25 @@ mod tests {
         assert!((a - 55.0).abs() < 8.0, "bar 1: {a}");
         assert!((e - 41.2).abs() < 6.0, "bar 2: {e}");
         assert_eq!(m.band_events().text(Track::Bass), "A | E");
+    }
+
+    #[test]
+    fn the_loop_can_be_32_bars_and_a_long_loop_cannot_take_a_recording() {
+        let mut b = Band::new(SR);
+        let m = Meters::default();
+        b.configure(BandSettings { bars: 99, bpm: 120.0, on: true, ..settings() });
+        assert_eq!(b.s.bars, MAX_BARS, "asked for more than the limit");
+        assert_eq!(b.loop_beats, (32 * 4) as f32);
+        // 32 bars of 4 at 120 bpm is 64 s: too long for a take, fine for roots
+        let mut a = BandSettings { bars: 32, bpm: 120.0, on: true, ..settings() };
+        a.src[1] = Source::Audio;
+        b.configure(a);
+        b.command(BandCmd::Record(Track::Bass), &m);
+        assert_eq!(b.rec, None, "no take is started in a loop that does not fit its buffer");
+        a.src[1] = Source::Style;
+        b.configure(a);
+        b.command(BandCmd::Record(Track::Bass), &m);
+        assert_eq!(b.rec, Some(Rec::Armed(Track::Bass)));
     }
 
     #[test]
