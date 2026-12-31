@@ -1363,6 +1363,7 @@ impl eframe::App for App {
             let mut open = true;
             let mut b = self.band;
             let mut cmds: Vec<BandCmd> = Vec::new();
+            let mut start_band = false;
             let (pos, (rec_track, rec_stage), ev, levels) = match &self.running {
                 Some(r) => (r.control.meters.band_pos(), r.control.meters.band_rec(), r.control.meters.band_events(), r.control.meters.band_levels()),
                 None => (0.0, (0, 0), Default::default(), [0.0; 6]),
@@ -1566,10 +1567,12 @@ impl eframe::App for App {
                                         cmds.push(BandCmd::CancelRecord);
                                     }
                                 } else if ui
-                                    .add_enabled(b.on, egui::Button::new(if audio { "● Record take" } else { "● Record roots" }))
+                                    .add_enabled(running, egui::Button::new(if audio { "● Record take" } else { "● Record roots" }))
                                     .on_hover_text(if audio { "Starts at the top of the loop: play your part once through" } else { "Starts at the top of the loop: play each chord's root note where it changes (or click the lane to place them)" })
                                     .clicked()
                                 {
+                                    // recording needs the band playing: it is started below, before this command
+                                    start_band = true;
                                     cmds.push(BandCmd::Record(track));
                                 }
                                 if track != Track::Bass && !audio && ui.add_enabled(!ev.roots_of(Track::Bass).is_empty(), egui::Button::new("= bass")).on_hover_text("Use the bass roots").clicked() {
@@ -1842,6 +1845,9 @@ impl eframe::App for App {
             self.band_view = view;
             if !open {
                 self.band_open = false;
+            }
+            if start_band {
+                b.on = true;
             }
             if b != self.band {
                 self.band = b;
