@@ -315,6 +315,8 @@ pub struct Listener {
     prev_lg: f32,
     onset: VecDeque<f32>,
     peak_flux: f32,
+    /// Slow average of the level, for finding calibration plucks.
+    cap_slow: f32,
     cool: u32,
     frames: u64,
     since_tempo: usize,
@@ -383,6 +385,7 @@ impl Listener {
             prev_lg: 0.0,
             onset: VecDeque::new(),
             peak_flux: 0.0,
+            cap_slow: 0.0,
             cool: 0,
             frames: 0,
             since_tempo: 0,
@@ -420,6 +423,8 @@ impl Listener {
     /// Record the next single note, from its pick, for calibration. `None` cancels.
     pub fn capture_next_note(&mut self, on: bool) {
         self.cap = on.then(|| Capture { buf: Vec::new(), started: false });
+        // whatever was ringing when the request came is the baseline the pluck must rise above
+        self.cap_slow = self.prev_lg;
         self.clip = None;
     }
 
@@ -635,15 +640,19 @@ impl Listener {
             self.onset_raw = Some(self.raw_n);
             self.tab_t0 = Some(self.raw_n);
             self.pitches.clear();
-            if let Some(c) = &mut self.cap {
-                if !c.started {
-                    // start a little before the detected onset: the pick came first
-                    let pre = (0.015 * self.sr_d) as usize;
-                    c.buf = (0..pre).map(|i| self.pre[(self.pre_pos + PRE_ROLL - pre + i) % PRE_ROLL]).collect();
-                    c.started = true;
-                }
+        }
+        // a calibration note starts where the level jumps well above its own recent average: a
+        // ringing previous note, or a louder one before it, cannot hide or fake the next pluck
+        let lg = self.prev_lg;
+        if let Some(c) = &mut self.cap {
+            if !c.started && lg > 2.5 * self.cap_slow + 0.03 {
+                // start a little before the detected onset: the pick came first
+                let pre = (0.015 * self.sr_d) as usize;
+                c.buf = (0..pre).map(|i| self.pre[(self.pre_pos + PRE_ROLL - pre + i) % PRE_ROLL]).collect();
+                c.started = true;
             }
         }
+        self.cap_slow = self.cap_slow * 0.97 + lg * 0.03;
         let cap = (HISTORY_SECS * self.env_rate) as usize;
         self.onset.push_back(flux);
         if self.onset.len() > cap {

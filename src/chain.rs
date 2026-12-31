@@ -532,7 +532,7 @@ mod tests {
                 if t < 0.0 {
                     return 0.0;
                 }
-                (1..=5).map(|k| (-3.0 * t).exp() * 0.25 / k as f32 * (std::f32::consts::TAU * 110.0 * k as f32 * t).sin()).sum()
+                (1..=5).map(|k| (-1.5 * t).exp() * 0.25 / k as f32 * (std::f32::consts::TAU * 110.0 * k as f32 * t).sin()).sum()
             })
             .collect()
     }
@@ -571,8 +571,10 @@ mod tests {
         let m = ctl.meters.clone();
         let mut got = 0;
         m.set_capturing(true);
-        for _ in 0..3 {
+        for k in 0..3 {
+            // each note is softer than the one before, like an open low E then a fretted A
             let mut audio = pluck(1.2);
+            audio.iter_mut().for_each(|v| *v *= 0.35f32.powi(k));
             let mut clip = None;
             for block in audio.chunks_mut(480) {
                 chain.process(block);

@@ -897,6 +897,27 @@ fn evaluate_old(net: &TabNet, bank: &Bank, n: usize, seed: u64) -> (f32, f32, f3
 mod tests {
     use super::*;
 
+    /// The calibration panel only moves on when the shipped detector hears the note it asked for.
+    #[test]
+    fn every_calibration_note_is_recognised_by_the_shipped_detector() {
+        let net = TabNet::shipped();
+        let fft = Fft::new();
+        let mut r = Rng::new(7);
+        let mut missed = vec![];
+        for s in 0..STRINGS {
+            for f in [0usize, 5, 9, 12] {
+                let want = OPEN[s] as usize + f;
+                let note = synth_note(s, f, WIN + (0.3 * RATE) as usize, &mut r);
+                let start = (0.06 * RATE) as usize;
+                let p = net.note_probs(&fft.features(&note[start..start + WIN]));
+                if p[want - NOTE_LO] < 0.2 {
+                    missed.push((s, f, p[want - NOTE_LO]));
+                }
+            }
+        }
+        assert!(missed.is_empty(), "not recognised: {missed:?}");
+    }
+
     #[test]
     fn chords_are_named_from_their_notes() {
         assert_eq!(chord_of(&[40, 47, 52, 56, 59, 64]), Some((4, 0))); // E major
