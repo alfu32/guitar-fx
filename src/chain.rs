@@ -566,6 +566,36 @@ mod tests {
     }
 
     #[test]
+    fn the_next_calibration_note_is_recorded_too() {
+        let (mut chain, ctl) = Chain::controlled(&[], SR, 0.0, 0.0);
+        let m = ctl.meters.clone();
+        let mut got = 0;
+        m.set_capturing(true);
+        for _ in 0..3 {
+            let mut audio = pluck(1.2);
+            let mut clip = None;
+            for block in audio.chunks_mut(480) {
+                chain.process(block);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                clip = clip.or_else(|| m.take_clip());
+            }
+            for _ in 0..100 {
+                if clip.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                clip = m.take_clip();
+            }
+            if clip.is_some() {
+                got += 1;
+                // what the panel does: ask again the moment a note is in
+                m.set_capturing(true);
+            }
+        }
+        assert_eq!(got, 3, "only {got} of 3 notes were recorded");
+    }
+
+    #[test]
     fn live_set_changes_the_sound_immediately() {
         let (mut chain, ctl) = Chain::controlled(&[spec("overdrive", "drive=0.0,level=1")], SR, 0.0, 0.0);
         let mut quiet = tone();

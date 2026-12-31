@@ -866,6 +866,9 @@ pub fn spawn(sr: f32, meters: Arc<Meters>) -> ListenTap {
             if let Some(c) = l.take_clip() {
                 meters.put_clip(c);
                 meters.set_capturing_done();
+                // the request is over; if the panel asks again at once (the next note) the change
+                // must still be seen, or the second note is never recorded
+                capturing = false;
             }
             meters.publish_analysis(l.analysis());
         }

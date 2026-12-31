@@ -78,11 +78,12 @@ impl CalibUi {
                 ui.horizontal(|ui| {
                     ui.label(format!("Listening on: {input}"));
                     let level = ((20.0 * m.in_peak().max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(level).desired_width(120.0).text("input"));
+                    // the meter is always there and never changes size; a silent input shows in its text
+                    // and colour only
+                    let silent = m.in_peak() < 0.002;
+                    let bar = egui::ProgressBar::new(level).desired_width(220.0).text(if silent { "no signal: check the In device" } else { "guitar signal" });
+                    ui.add(if silent { bar.fill(egui::Color32::from_rgb(150, 100, 40)) } else { bar });
                 });
-                if m.in_peak() < 0.002 {
-                    ui.weak("No signal at the input yet. Check that this is the device your guitar is on (top bar, In), and pluck a string.");
-                }
             }
         }
         ui.add_space(4.0);
@@ -145,8 +146,12 @@ impl CalibUi {
                         }
                     }
                 });
-            } else if meters.is_some_and(|m| m.capturing()) {
-                ui.weak("Waiting for the note…");
+            } else {
+                // same height as the buttons above, so nothing moves when a note is held
+                ui.horizontal(|ui| {
+                    ui.add_enabled(false, egui::Button::new("Use it anyway"));
+                    ui.weak(if meters.is_some_and(|m| m.capturing()) { "Waiting for the note…" } else { "" });
+                });
             }
             ui.add(egui::ProgressBar::new(self.idx as f32 / self.targets.len() as f32).text(format!("{} / {}", self.idx, self.targets.len())));
             ui.horizontal(|ui| {
@@ -218,9 +223,8 @@ impl CalibUi {
                 self.job = None;
             }
         }
-        if !self.message.is_empty() {
-            ui.label(&self.message);
-        }
+        // always one reserved line, so a message appearing never pushes the panel around
+        ui.label(if self.message.is_empty() { " " } else { &self.message });
         want_start
     }
 
