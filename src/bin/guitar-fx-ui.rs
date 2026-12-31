@@ -1100,6 +1100,9 @@ impl eframe::App for App {
                 });
             });
             self.setup_open = open;
+            if !open {
+                self.calib.idle(meters.as_deref());
+            }
             if want_start && self.running.is_none() {
                 self.start();
             }

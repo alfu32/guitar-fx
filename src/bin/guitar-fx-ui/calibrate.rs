@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use guitar_fx_core::chain::Meters;
-use guitar_fx_core::tabnet::{self, Calibration, Fft, TabNet, MAX_FRET, OPEN};
+use guitar_fx_core::tabnet::{self, Calibration, Fft, TabNet, OPEN};
 use guitar_fx_core::trainer::{self, Progress};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -11,19 +11,35 @@ use std::sync::Arc;
 const STRING_NAMES: [&str; 6] = ["low E (6th string)", "A (5th string)", "D (4th string)", "G (3rd string)", "B (2nd string)", "high E (1st string)"];
 const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
+/// Frets drawn on the board: 0 (open) to this one.
+const SHOWN: usize = 14;
+
+/// A recording under review, with what the detector makes of it.
+struct Shown {
+    clip: Vec<f32>,
+    verdict: String,
+    matches: bool,
+    usable: bool,
+    wave: Vec<(f32, f32)>,
+}
+
 pub struct CalibUi {
     full: bool,
     cal: Calibration,
     targets: Vec<(u8, u8)>,
-    idx: usize,
-    active: bool,
+    /// The spot on the fretboard being looked at or recorded.
+    sel: (u8, u8),
+    /// Waiting for the player to pluck the selected spot.
+    armed: bool,
+    /// A note just recorded: nothing is stored until the player says it was a good one.
+    pending: Option<Shown>,
+    /// The stored recording of the selected spot, analysed once for display.
+    stored: Option<((u8, u8), Shown)>,
     message: String,
     job: Option<Arc<Progress>>,
     steps: usize,
     net: Arc<TabNet>,
     fft: Fft,
-    /// A note that did not look like the one asked for, kept so it can be used anyway.
-    held: Option<Vec<f32>>,
 }
 
 impl Default for CalibUi {
@@ -33,14 +49,15 @@ impl Default for CalibUi {
             full: false,
             cal,
             targets: Vec::new(),
-            idx: 0,
-            active: false,
+            sel: (0, 0),
+            armed: false,
+            pending: None,
+            stored: None,
             message: String::new(),
             job: None,
             steps: 1200,
             net: TabNet::shipped(),
             fft: Fft::new(),
-            held: None,
         };
         s.targets = targets(s.full);
         s
@@ -57,18 +74,189 @@ fn note_name(string: u8, fret: u8) -> String {
     format!("{}{}", NOTE_NAMES[(m % 12) as usize], m as i32 / 12 - 1)
 }
 
+const GREEN: egui::Color32 = egui::Color32::from_rgb(90, 200, 120);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(240, 170, 60);
+
 impl CalibUi {
+    /// Called every frame while the Setup window is closed: never leave the Listener recording.
+    pub fn idle(&mut self, meters: Option<&Meters>) {
+        if self.armed {
+            self.disarm(meters);
+        }
+    }
+
+    fn disarm(&mut self, meters: Option<&Meters>) {
+        self.armed = false;
+        if let Some(m) = meters {
+            m.set_capturing(false);
+        }
+    }
+
+    fn arm(&mut self, meters: Option<&Meters>) {
+        self.pending = None;
+        match meters {
+            Some(m) => {
+                m.set_capturing(true);
+                self.armed = true;
+                self.message.clear();
+            }
+            None => self.message = "Audio is not running: press “Start audio” above first.".into(),
+        }
+    }
+
+    fn select(&mut self, pos: (u8, u8), meters: Option<&Meters>) {
+        if pos != self.sel {
+            self.disarm(meters);
+            self.pending = None;
+            self.stored = None;
+            self.sel = pos;
+        }
+    }
+
+    fn analyse(&self, s: u8, f: u8, clip: Vec<f32>) -> Shown {
+        let start = (0.06 * tabnet::RATE) as usize;
+        let rms = (clip.iter().map(|v| v * v).sum::<f32>() / clip.len().max(1) as f32).sqrt();
+        let n = 240;
+        let step = (clip.len() / n).max(1);
+        let wave = clip.chunks(step).map(|c| (c.iter().cloned().fold(0.0f32, f32::min), c.iter().cloned().fold(0.0f32, f32::max))).collect();
+        if clip.len() < start + tabnet::WIN || rms < 0.002 {
+            let verdict = if rms < 0.002 { "Hardly any sound was recorded." } else { "The recording is too short." };
+            return Shown { clip, verdict: verdict.into(), matches: false, usable: false, wave };
+        }
+        let probs = self.net.note_probs(&self.fft.features(&clip[start..start + tabnet::WIN]));
+        let want = OPEN[s as usize] as usize + f as usize;
+        let matches = probs.get(want - tabnet::NOTE_LO).copied().unwrap_or(0.0) >= 0.2;
+        let heard: Vec<String> = probs
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v > 0.5)
+            .map(|(i, _)| {
+                let m = i + tabnet::NOTE_LO;
+                format!("{}{}", NOTE_NAMES[m % 12], m as i32 / 12 - 1)
+            })
+            .collect();
+        let heard = if heard.is_empty() { "no clear note".to_string() } else { heard.join(", ") };
+        let verdict = if matches { format!("Sounds like {}.", note_name(s, f)) } else { format!("Expected {}, but it sounds like {heard}.", note_name(s, f)) };
+        Shown { clip, verdict, matches, usable: true, wave }
+    }
+
+    fn keep(&mut self, meters: Option<&Meters>) {
+        let Some(p) = self.pending.take() else { return };
+        let (s, f) = self.sel;
+        self.cal.set(s, f, p.clip);
+        let _ = std::fs::create_dir_all(guitar_fx_core::paths::config_dir());
+        let _ = std::fs::write(tabnet::calibration_path(), self.cal.to_bytes());
+        self.stored = None;
+        // on to the next suggested spot that has no recording yet, ready for its pluck
+        let at = self.targets.iter().position(|t| *t == (s, f)).unwrap_or(0);
+        let next = (1..=self.targets.len()).map(|k| self.targets[(at + k) % self.targets.len()]).find(|t| self.cal.get(t.0, t.1).is_none());
+        match next {
+            Some(t) => {
+                self.sel = t;
+                self.arm(meters);
+            }
+            None => {
+                self.disarm(meters);
+                self.message = "Every suggested note is recorded. Press “Train on my guitar”, or click any spot to redo it.".into();
+            }
+        }
+    }
+
+    fn step(&mut self, dir: i32, meters: Option<&Meters>) {
+        let n = self.targets.len() as i32;
+        let at = self.targets.iter().position(|t| *t == self.sel);
+        let to = match at {
+            Some(i) => (i as i32 + dir).rem_euclid(n) as usize,
+            None => if dir > 0 { 0 } else { n as usize - 1 },
+        };
+        let t = self.targets[to];
+        self.select(t, meters);
+    }
+
+    fn board(&mut self, ui: &mut egui::Ui, meters: Option<&Meters>) {
+        let label_w = 22.0;
+        let width = ui.available_width();
+        let (resp, painter) = ui.allocate_painter(egui::vec2(width, 6.0 * 24.0 + 22.0), egui::Sense::click());
+        let r = resp.rect;
+        let left = r.left() + label_w;
+        let cw = (r.right() - left) / (SHOWN + 1) as f32;
+        let top = r.top() + 20.0;
+        let rh = 24.0;
+        let ink = ui.visuals().weak_text_color();
+        let cx = |f: usize| left + (f as f32 + 0.5) * cw;
+        let cy = |s: usize| top + (5 - s) as f32 * rh + rh * 0.5; // high e on top, like a tab
+        for f in [0usize, 3, 5, 7, 9, 12, 14] {
+            painter.text(egui::pos2(cx(f), r.top() + 8.0), egui::Align2::CENTER_CENTER, f.to_string(), egui::FontId::proportional(11.0), ink);
+        }
+        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(r.right(), top + 6.0 * rh)), 4.0, egui::Color32::from_rgb(40, 34, 28));
+        for f in 0..=SHOWN {
+            let x = left + f as f32 * cw;
+            let w = if f == 1 { 4.0 } else { 1.0 };
+            painter.line_segment([egui::pos2(x, top), egui::pos2(x, top + 6.0 * rh)], egui::Stroke::new(w, egui::Color32::from_rgb(150, 150, 150)));
+        }
+        for s in 0..6usize {
+            let y = cy(s);
+            painter.text(egui::pos2(r.left() + 8.0, y), egui::Align2::CENTER_CENTER, &note_name(s as u8, 0)[..1], egui::FontId::proportional(11.0), ink);
+            painter.line_segment([egui::pos2(left, y), egui::pos2(r.right(), y)], egui::Stroke::new(0.8 + (5 - s) as f32 * -0.1 + s as f32 * 0.35, egui::Color32::from_rgb(190, 180, 150)));
+        }
+        let pulse = 0.5 + 0.5 * (ui.input(|i| i.time) * 4.0).sin() as f32;
+        for s in 0..6u8 {
+            for f in 0..=SHOWN as u8 {
+                let c = egui::pos2(cx(f as usize), cy(s as usize));
+                let done = self.cal.get(s, f).is_some();
+                let suggested = self.targets.contains(&(s, f));
+                let chosen = (s, f) == self.sel;
+                if done {
+                    painter.circle_filled(c, 8.0, GREEN);
+                } else if suggested {
+                    painter.circle_stroke(c, 7.0, egui::Stroke::new(1.5, AMBER));
+                } else {
+                    painter.circle_filled(c, 2.0, egui::Color32::from_gray(100));
+                }
+                if chosen {
+                    let w = if self.armed { 2.0 + 2.0 * pulse } else { 2.5 };
+                    painter.circle_stroke(c, 11.0, egui::Stroke::new(w, if self.armed { egui::Color32::from_rgb(255, 90, 70) } else { egui::Color32::WHITE }));
+                }
+            }
+        }
+        if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+            if p.x > left && p.y > top && p.y < top + 6.0 * rh {
+                let f = (((p.x - left) / cw) as usize).min(SHOWN) as u8;
+                let s = 5 - (((p.y - top) / rh) as usize).min(5) as u8;
+                self.select((s, f), meters);
+            }
+        }
+    }
+
+    fn wave(&self, ui: &mut egui::Ui, shown: Option<&Shown>) {
+        let (resp, p) = ui.allocate_painter(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
+        let r = resp.rect;
+        p.rect_filled(r, 3.0, egui::Color32::from_rgb(24, 24, 28));
+        p.line_segment([egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)], egui::Stroke::new(1.0, egui::Color32::from_gray(60)));
+        let Some(sh) = shown else { return };
+        let peak = sh.wave.iter().fold(0.05f32, |m, (a, b)| m.max(a.abs()).max(b.abs()));
+        let n = sh.wave.len().max(1) as f32;
+        // the part the detector analyses
+        let x0 = r.left() + r.width() * (0.06 * tabnet::RATE) / sh.clip.len().max(1) as f32;
+        let x1 = r.left() + r.width() * (0.06 * tabnet::RATE + tabnet::WIN as f32) / sh.clip.len().max(1) as f32;
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, r.top()), egui::pos2(x1.min(r.right()), r.bottom())), 0.0, egui::Color32::from_rgba_unmultiplied(240, 170, 60, 28));
+        for (i, (lo, hi)) in sh.wave.iter().enumerate() {
+            let x = r.left() + r.width() * (i as f32 + 0.5) / n;
+            let h = r.height() * 0.48 / peak;
+            p.line_segment([egui::pos2(x, r.center().y - hi * h), egui::pos2(x, r.center().y - lo * h - 0.5)], egui::Stroke::new(1.5, GREEN));
+        }
+    }
+
     /// Returns true when the user asked to start the audio.
     pub fn show(&mut self, ui: &mut egui::Ui, meters: Option<&Meters>, input: &str) -> bool {
         let mut want_start = false;
         ui.heading("Calibrate instrument");
-        ui.label("The program reads which string and fret you play from a small neural network. It ships trained on a model of guitar strings; recording a few notes of your own guitar teaches it your instrument, and it gets much better at telling the same note apart on different strings.");
-        ui.add_space(2.0);
-        ui.weak("The audio has to be running (Start). It listens to the guitar input before any effect, so your effects can stay on or off, as you like.");
+        ui.label("The program reads which string and fret you play from a small neural network. It ships trained on a model of guitar strings; recording a few notes of your own guitar teaches it your instrument.");
+        ui.weak("Click a spot on the fretboard, pluck that note once, then look at the recording: keep it if it is a clean note, or record it again. Nothing is saved until you press Keep. Green = recorded, amber ring = suggested, red = waiting for your pluck.");
         match meters {
             None => {
                 ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::from_rgb(230, 170, 80), "Audio is not running.");
+                    ui.colored_label(AMBER, "Audio is not running.");
                     if ui.button("Start audio").clicked() {
                         want_start = true;
                     }
@@ -86,106 +274,124 @@ impl CalibUi {
                 });
             }
         }
-        ui.add_space(4.0);
+        if meters.is_none() && self.armed {
+            self.armed = false;
+        }
         let busy = self.job.as_ref().is_some_and(|j| !j.done.load(Relaxed));
 
-        // collect a note that arrived
-        if self.active {
-            match meters {
-                None => {
-                    self.active = false;
-                    self.message = "Press Start so the program can hear the guitar.".into();
+        // a note that arrived becomes a recording to review, never a stored one
+        if self.armed && self.pending.is_none() {
+            if let Some(m) = meters {
+                if let Some(clip) = m.take_clip() {
+                    let (s, f) = self.sel;
+                    self.pending = Some(self.analyse(s, f, clip));
+                    self.armed = false;
                 }
-                Some(m) => {
-                    if self.held.is_none() {
-                        if let Some(clip) = m.take_clip() {
-                            self.accept(clip);
-                        }
-                        if self.active && self.held.is_none() && !m.capturing() {
-                            m.set_capturing(true);
-                        }
-                    }
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
             }
-        }
-
-        ui.add_enabled_ui(!busy && !self.active, |ui| {
-            ui.horizontal(|ui| {
-                if ui.selectable_label(!self.full, "Quick (24 notes)").clicked() {
-                    self.full = false;
-                    self.targets = targets(false);
-                }
-                if ui.selectable_label(self.full, "Thorough (48 notes)").clicked() {
-                    self.full = true;
-                    self.targets = targets(true);
-                }
-            });
-        });
-        ui.label(format!("{} of your notes recorded ({} string-and-fret spots covered)", self.cal.clips.len(), self.cal.covered()));
-
-        if self.active {
-            let (s, f) = self.targets[self.idx.min(self.targets.len() - 1)];
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(format!("Pluck the {} at fret {}  ({})", STRING_NAMES[s as usize], f, note_name(s, f))).size(20.0).strong());
-            ui.weak("One clean note, then let it ring. It moves on by itself when it has heard it.");
-            if self.held.is_some() {
-                ui.horizontal(|ui| {
-                    if ui.button("Use it anyway").clicked() {
-                        if let Some(clip) = self.held.take() {
-                            self.keep(clip);
-                        }
-                        if let Some(m) = meters {
-                            m.set_capturing(true);
-                        }
-                    }
-                    if ui.button("Play it again").clicked() {
-                        self.held = None;
-                        if let Some(m) = meters {
-                            m.set_capturing(true);
-                        }
-                    }
-                });
-            } else {
-                // same height as the buttons above, so nothing moves when a note is held
-                ui.horizontal(|ui| {
-                    ui.add_enabled(false, egui::Button::new("Use it anyway"));
-                    ui.weak(if meters.is_some_and(|m| m.capturing()) { "Waiting for the note…" } else { "" });
-                });
-            }
-            ui.add(egui::ProgressBar::new(self.idx as f32 / self.targets.len() as f32).text(format!("{} / {}", self.idx, self.targets.len())));
-            ui.horizontal(|ui| {
-                if ui.button("Skip this note").clicked() {
-                    self.idx += 1;
-                    self.next(meters);
-                }
-                if ui.button("Stop").clicked() {
-                    self.stop(meters);
-                }
-            });
-        } else if !busy {
-            ui.horizontal(|ui| {
-                if ui.button(if self.cal.clips.is_empty() { "Start" } else { "Record more notes" }).clicked() {
-                    self.idx = 0;
-                    self.message.clear();
-                    self.held = None;
-                    if meters.is_none() {
-                        self.message = "Audio is not running: press “Start audio” above first.".into();
-                    } else {
-                        self.active = true;
-                        self.next(meters);
-                    }
-                }
-                if ui.add_enabled(!self.cal.clips.is_empty(), egui::Button::new("Forget my recordings")).clicked() {
-                    self.cal = Calibration::default();
-                    let _ = std::fs::remove_file(tabnet::calibration_path());
-                    self.message = "Recordings removed.".into();
-                }
-            });
         }
 
         ui.add_space(4.0);
-        ui.add_enabled_ui(!busy && !self.active, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Suggested notes:");
+            if ui.selectable_label(!self.full, "Quick (24)").clicked() {
+                self.full = false;
+                self.targets = targets(false);
+            }
+            if ui.selectable_label(self.full, "Thorough (48)").clicked() {
+                self.full = true;
+                self.targets = targets(true);
+            }
+        });
+        self.board(ui, meters);
+
+        let (s, f) = self.sel;
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(format!("{}, fret {}  ({})", STRING_NAMES[s as usize], f, note_name(s, f))).size(17.0).strong());
+        // one fixed-size area for every state, so nothing moves as notes come and go
+        if self.stored.as_ref().map(|x| x.0) != Some(self.sel) {
+            self.stored = self.cal.get(s, f).cloned().map(|c| (self.sel, self.analyse(s, f, c)));
+        }
+        let stored_shown = self.stored.as_ref().filter(|x| x.0 == self.sel).map(|x| &x.1);
+        let shown = self.pending.as_ref().or(stored_shown);
+        self.wave(ui, shown);
+        let status = if let Some(p) = &self.pending {
+            format!("Just recorded. {}", p.verdict)
+        } else if self.armed {
+            "Waiting for your pluck… (one clean note, let it ring)".to_string()
+        } else if let Some(sh) = stored_shown {
+            format!("Recorded. {}", sh.verdict)
+        } else {
+            "No recording for this spot yet.".to_string()
+        };
+        let colour = match (&self.pending, stored_shown) {
+            (Some(p), _) if !p.matches => AMBER,
+            (None, Some(sh)) if !sh.matches => AMBER,
+            _ => ui.visuals().text_color(),
+        };
+        ui.colored_label(colour, status);
+        let has_pending = self.pending.is_some();
+        let has_stored = stored_shown.is_some();
+        let usable = self.pending.as_ref().is_some_and(|p| p.usable);
+        let armed = self.armed;
+        let mut nav = 0;
+        let mut do_keep = false;
+        let mut do_arm = false;
+        let mut do_cancel = false;
+        let mut do_delete = false;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(usable, egui::Button::new("Keep")).clicked() {
+                do_keep = true;
+            }
+            let label = if has_pending || has_stored { "Record again" } else { "Record this note" };
+            if ui.add_enabled(!armed && !busy, egui::Button::new(label)).clicked() {
+                do_arm = true;
+            }
+            if ui.add_enabled(armed, egui::Button::new("Cancel")).clicked() {
+                do_cancel = true;
+            }
+            if ui.add_enabled(!has_pending && has_stored, egui::Button::new("Delete")).clicked() {
+                do_delete = true;
+            }
+            ui.separator();
+            if ui.button("◀ Previous").clicked() {
+                nav = -1;
+            }
+            if ui.button("Next ▶").clicked() {
+                nav = 1;
+            }
+        });
+        if nav != 0 {
+            self.step(nav, meters);
+        }
+        if do_keep {
+            self.keep(meters);
+        }
+        if do_arm {
+            self.arm(meters);
+        }
+        if do_cancel {
+            self.disarm(meters);
+        }
+        if do_delete {
+            self.cal.remove(s, f);
+            let _ = std::fs::write(tabnet::calibration_path(), self.cal.to_bytes());
+            self.stored = None;
+        }
+        ui.label(format!("{} spots recorded of {} suggested", self.targets.iter().filter(|t| self.cal.get(t.0, t.1).is_some()).count(), self.targets.len()));
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!self.cal.clips.is_empty() && !busy, egui::Button::new("Forget all my recordings")).clicked() {
+                self.disarm(meters);
+                self.cal = Calibration::default();
+                self.pending = None;
+                self.stored = None;
+                let _ = std::fs::remove_file(tabnet::calibration_path());
+                self.message = "Recordings removed.".into();
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!busy && !self.armed, |ui| {
             ui.add(egui::Slider::new(&mut self.steps, 300..=4000).text("training steps"));
             ui.horizontal(|ui| {
                 if ui.add_enabled(self.cal.covered() >= 6, egui::Button::new("Train on my guitar")).on_hover_text("Needs a few recorded notes; about a minute").clicked() {
@@ -226,75 +432,5 @@ impl CalibUi {
         // always one reserved line, so a message appearing never pushes the panel around
         ui.label(if self.message.is_empty() { " " } else { &self.message });
         want_start
-    }
-
-    fn next(&mut self, meters: Option<&Meters>) {
-        if self.idx >= self.targets.len() {
-            self.stop(meters);
-            self.message = format!("All {} notes recorded. Press “Train on my guitar”.", self.targets.len());
-            return;
-        }
-        if let Some(m) = meters {
-            m.set_capturing(true);
-        }
-    }
-
-    fn stop(&mut self, meters: Option<&Meters>) {
-        self.active = false;
-        self.held = None;
-        if let Some(m) = meters {
-            m.set_capturing(false);
-        }
-    }
-
-    /// A note was recorded: keep it if it sounds like the one that was asked for; otherwise say
-    /// what was heard and let the player decide (a guitar a little off pitch, or a net that has
-    /// not met this instrument yet, must not stop the calibration).
-    fn accept(&mut self, clip: Vec<f32>) {
-        let (s, f) = self.targets[self.idx.min(self.targets.len() - 1)];
-        let start = (0.06 * tabnet::RATE) as usize;
-        if clip.len() < start + tabnet::WIN {
-            return;
-        }
-        let rms = (clip.iter().map(|v| v * v).sum::<f32>() / clip.len() as f32).sqrt();
-        if rms < 0.002 {
-            self.message = "That was too quiet; pluck a little harder.".into();
-            return;
-        }
-        let probs = self.net.note_probs(&self.fft.features(&clip[start..start + tabnet::WIN]));
-        let want = OPEN[s as usize] as usize + f as usize;
-        debug_assert!(f as usize <= MAX_FRET);
-        let near = |m: usize| probs.get(m - tabnet::NOTE_LO).copied().unwrap_or(0.0);
-        if near(want) >= 0.2 {
-            self.message.clear();
-            self.keep(clip);
-            return;
-        }
-        let heard = probs.iter().enumerate().filter(|(_, v)| **v > 0.5).map(|(i, _)| {
-            let m = i + tabnet::NOTE_LO;
-            format!("{}{}", NOTE_NAMES[m % 12], m as i32 / 12 - 1)
-        });
-        let heard: Vec<String> = heard.collect();
-        self.message = format!(
-            "Expected {} ({} fret {}), but heard {}. Play it again, or use it anyway if it was right.",
-            note_name(s, f),
-            STRING_NAMES[s as usize],
-            f,
-            if heard.is_empty() { "no clear note".to_string() } else { heard.join(", ") }
-        );
-        self.held = Some(clip);
-    }
-
-    fn keep(&mut self, clip: Vec<f32>) {
-        let (s, f) = self.targets[self.idx.min(self.targets.len() - 1)];
-        self.message.clear();
-        self.cal.add(s, f, clip);
-        let _ = std::fs::create_dir_all(guitar_fx_core::paths::config_dir());
-        let _ = std::fs::write(tabnet::calibration_path(), self.cal.to_bytes());
-        self.idx += 1;
-        if self.idx >= self.targets.len() {
-            self.active = false;
-            self.message = format!("All {} notes recorded. Press “Train on my guitar”.", self.targets.len());
-        }
     }
 }

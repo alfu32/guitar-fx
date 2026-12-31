@@ -370,6 +370,20 @@ impl Calibration {
         self.clips.push((string, fret, clip));
     }
 
+    /// The recording of this spot, replacing any earlier one (re-recording a note).
+    pub fn set(&mut self, string: u8, fret: u8, clip: Vec<f32>) {
+        self.remove(string, fret);
+        self.add(string, fret, clip);
+    }
+
+    pub fn remove(&mut self, string: u8, fret: u8) {
+        self.clips.retain(|c| (c.0, c.1) != (string, fret));
+    }
+
+    pub fn get(&self, string: u8, fret: u8) -> Option<&Vec<f32>> {
+        self.clips.iter().find(|c| (c.0, c.1) == (string, fret)).map(|c| &c.2)
+    }
+
     /// Which (string, fret) pairs have a recording.
     pub fn covered(&self) -> usize {
         let mut seen: Vec<(u8, u8)> = self.clips.iter().map(|c| (c.0, c.1)).collect();
