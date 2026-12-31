@@ -4,6 +4,7 @@
 use eframe::egui;
 use guitar_fx_core::chain::Meters;
 use guitar_fx_core::tabnet::{self, Calibration, Fft, TabNet, OPEN};
+use guitar_fx_core::profiles;
 use guitar_fx_core::trainer::{self, Progress};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -40,11 +41,17 @@ pub struct CalibUi {
     steps: usize,
     net: Arc<TabNet>,
     fft: Fft,
+    /// The trained instruments (calibration profiles) the player keeps.
+    instruments: Vec<String>,
+    instrument: String,
+    name_edit: String,
+    note: String,
+    confirm_delete: bool,
 }
 
 impl Default for CalibUi {
     fn default() -> Self {
-        let cal = std::fs::read(tabnet::calibration_path()).ok().and_then(|b| Calibration::from_bytes(&b).ok()).unwrap_or_default();
+        let cal = Calibration::default();
         let mut s = Self {
             full: false,
             cal,
@@ -58,7 +65,14 @@ impl Default for CalibUi {
             steps: 1200,
             net: TabNet::shipped(),
             fft: Fft::new(),
+            instruments: Vec::new(),
+            instrument: String::new(),
+            name_edit: String::new(),
+            note: String::new(),
+            confirm_delete: false,
         };
+        s.refresh_instruments();
+        s.reload(None);
         s.targets = targets(s.full);
         s
     }
@@ -82,6 +96,113 @@ impl CalibUi {
     pub fn idle(&mut self, meters: Option<&Meters>) {
         if self.armed {
             self.disarm(meters);
+        }
+    }
+
+    fn refresh_instruments(&mut self) {
+        self.instruments = profiles::names();
+        if self.instruments.is_empty() {
+            // a first run: the default instrument exists as soon as there is something to keep
+            let _ = profiles::create(profiles::DEFAULT_NAME);
+            self.instruments = profiles::names();
+        }
+        self.instrument = profiles::active();
+    }
+
+    /// Load the active instrument's recordings and detector.
+    fn reload(&mut self, meters: Option<&Meters>) {
+        self.disarm(meters);
+        self.pending = None;
+        self.stored = None;
+        self.confirm_delete = false;
+        self.cal = std::fs::read(tabnet::calibration_path()).ok().and_then(|b| Calibration::from_bytes(&b).ok()).unwrap_or_default();
+        self.net = TabNet::current();
+        if let Some(m) = meters {
+            m.bump_tab_model();
+        }
+    }
+
+    fn switch_to(&mut self, name: &str, meters: Option<&Meters>) {
+        match profiles::set_active(name) {
+            Ok(()) => {
+                self.refresh_instruments();
+                self.reload(meters);
+                self.note.clear();
+            }
+            Err(e) => self.note = e,
+        }
+    }
+
+    /// Add, rename, copy and delete instruments; the list is the player's own.
+    fn instruments_ui(&mut self, ui: &mut egui::Ui, meters: Option<&Meters>, busy: bool) {
+        let mut pick: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label("Instrument:");
+            egui::ComboBox::from_id_salt("instrument").width(200.0).selected_text(self.instrument.clone()).show_ui(ui, |ui| {
+                for n in &self.instruments {
+                    let label = if profiles::has_model(n) { format!("{n}  (trained)") } else { n.clone() };
+                    if ui.selectable_label(*n == self.instrument, label).clicked() {
+                        pick = Some(n.clone());
+                    }
+                }
+            });
+            ui.weak(if profiles::has_model(&self.instrument) { "trained on its recordings" } else { "uses the shipped detector until trained" });
+        });
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.name_edit).desired_width(150.0).hint_text("name"));
+                let named = !self.name_edit.trim().is_empty();
+                let mut result: Option<Result<String, String>> = None;
+                if ui.add_enabled(named, egui::Button::new("Add new")).on_hover_text("An empty instrument: record its notes, then train").clicked() {
+                    result = Some(profiles::create(&self.name_edit));
+                }
+                if ui.add_enabled(named, egui::Button::new("Rename")).clicked() {
+                    result = Some(profiles::rename(&self.instrument, &self.name_edit));
+                }
+                if ui.add_enabled(named, egui::Button::new("Copy")).on_hover_text("A new instrument that starts as a copy of this one").clicked() {
+                    result = Some(profiles::duplicate(&self.instrument, &self.name_edit));
+                }
+                let can_delete = self.instruments.len() > 1;
+                let label = if self.confirm_delete { "Really delete?" } else { "Delete" };
+                if ui.add_enabled(can_delete, egui::Button::new(label)).clicked() {
+                    if self.confirm_delete {
+                        match profiles::delete(&self.instrument) {
+                            Ok(now) => {
+                                self.refresh_instruments();
+                                self.reload(meters);
+                                self.note = format!("Deleted. Now using “{now}”.");
+                            }
+                            Err(e) => self.note = e,
+                        }
+                    } else {
+                        self.confirm_delete = true;
+                    }
+                }
+                if let Some(r) = result {
+                    self.confirm_delete = false;
+                    match r {
+                        Ok(name) => {
+                            let renamed = self.instrument != name && profiles::active() == name;
+                            self.name_edit.clear();
+                            if renamed {
+                                self.refresh_instruments();
+                                self.note = format!("Now called “{name}”.");
+                            } else {
+                                pick = Some(name);
+                            }
+                        }
+                        Err(e) => self.note = e,
+                    }
+                }
+            });
+        });
+        ui.weak(if self.note.is_empty() { " " } else { &self.note });
+        if let Some(n) = pick {
+            if n != self.instrument {
+                self.switch_to(&n, meters);
+            } else {
+                self.refresh_instruments();
+            }
         }
     }
 
@@ -278,6 +399,8 @@ impl CalibUi {
             self.armed = false;
         }
         let busy = self.job.as_ref().is_some_and(|j| !j.done.load(Relaxed));
+        ui.add_space(4.0);
+        self.instruments_ui(ui, meters, busy);
 
         // a note that arrived becomes a recording to review, never a stored one
         if self.armed && self.pending.is_none() {

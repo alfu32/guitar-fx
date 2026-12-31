@@ -121,7 +121,9 @@ cannot know your guitar. **Setup → Calibrate instrument** shows a fretboard: c
 recording (waveform, and what the detector hears) and press Keep, or Record again. Nothing is stored until you keep
 it, and you can go back to any spot to redo or delete it (green = recorded, amber ring = suggested; 24 notes suggested,
 or 48 for more). It then fine-tunes the network on strums mixed from your own recordings, in about a minute. The
-recordings and the tuned network live in the config folder (`calibration.bin`, `tabnet.bin`); "Back to the shipped
+recordings and the tuned network belong to an *instrument* (a calibration profile): keep as many as you like (one per
+guitar), and add, rename, copy, delete and switch between them at the top of the Setup panel. They live in the config
+folder under `profiles/<name>/` (`calibration.bin`, `tabnet.bin`); "Back to the shipped
 detector" undoes it. To regenerate the shipped network: `cargo run --release --example train_tabs 9000 src/tabnet_default.bin`.
 
 ## Practice tools (UI)

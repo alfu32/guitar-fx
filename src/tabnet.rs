@@ -753,12 +753,13 @@ impl TabNet {
 }
 
 /// Where the detector fine-tuned on your guitar, and your calibration recordings, are kept.
+/// They belong to the active calibration profile (see `profiles`).
 pub fn user_model_path() -> std::path::PathBuf {
-    crate::paths::config_dir().join("tabnet.bin")
+    crate::profiles::model_path()
 }
 
 pub fn calibration_path() -> std::path::PathBuf {
-    crate::paths::config_dir().join("calibration.bin")
+    crate::profiles::recordings_path()
 }
 
 static DEFAULT_BYTES: &[u8] = include_bytes!("tabnet_default.bin");

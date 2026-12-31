@@ -198,6 +198,7 @@ pub fn train_files(name: &str, dry: &str, wet: &str, shape: Shape, taps: usize, 
 /// calibration and returns how well it does on such strums, in percent of notes found.
 pub fn calibrate(cal: &crate::tabnet::Calibration, steps: usize, p: &Progress) -> Result<f32, String> {
     let (net, pct) = calibrate_net(cal, steps, p)?;
+    crate::profiles::ensure_dir();
     net.save(&crate::tabnet::user_model_path())?;
     std::fs::write(crate::tabnet::calibration_path(), cal.to_bytes()).map_err(|e| e.to_string())?;
     Ok(pct)
