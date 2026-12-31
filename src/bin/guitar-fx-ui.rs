@@ -30,6 +30,37 @@ const BUFFERS: [u32; 6] = [32, 64, 128, 256, 512, 1024];
 const HISTORY: usize = 72;
 /// Height of the always-present drop slot between cards; constant so nothing shifts while dragging.
 const GAP: f32 = 18.0;
+/// Width of an effect card in the row and grid layouts.
+const CARD_W: f32 = 340.0;
+
+/// How the effect chain is laid out; the order always reads left to right, top to bottom.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainLayout {
+    Column,
+    Row,
+    Grid,
+}
+
+impl ChainLayout {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Column => "column",
+            Self::Row => "row",
+            Self::Grid => "grid",
+        }
+    }
+    fn load() -> Self {
+        match std::fs::read_to_string(config_dir().join("layout.txt")).unwrap_or_default().trim() {
+            "row" => Self::Row,
+            "grid" => Self::Grid,
+            _ => Self::Column,
+        }
+    }
+    fn save(self) {
+        let _ = std::fs::create_dir_all(config_dir());
+        let _ = std::fs::write(config_dir().join("layout.txt"), self.name());
+    }
+}
 
 use guitar_fx_core::paths::{self, config_dir};
 
@@ -102,6 +133,7 @@ struct App {
     shown_out: f32,
     /// The reserved drop slots (one before every card and one after the last), from the last frame.
     gap_rects: Vec<egui::Rect>,
+    layout: ChainLayout,
     dragging: Option<usize>,
     last_hist: Instant,
     metro_on: bool,
@@ -158,6 +190,7 @@ impl App {
             shown_in: 0.0,
             shown_out: 0.0,
             gap_rects: Vec::new(),
+            layout: ChainLayout::load(),
             dragging: None,
             last_hist: Instant::now(),
             metro_on: false,
@@ -303,6 +336,108 @@ impl App {
             name(self.in_sel, &self.in_devices),
             name(self.out_sel, &self.out_devices)
         )
+    }
+
+    /// One effect card: grip, switch, title, level and its controls.
+    fn draw_card(&mut self, ui: &mut egui::Ui, i: usize, drop_slot: Option<usize>, acts: &mut Vec<Act>, drag_now: &mut Option<usize>, drop_at: &mut Option<(usize, usize)>) {
+        let (id, title) = (self.chain[i].id, self.chain[i].spec.def.title);
+        let color = theme::accent(self.chain[i].spec.def.name);
+        let dim = self.chain[i].bypass;
+        let shown = if dim { theme::tint(color, 90) } else { color };
+        let lifted = self.dragging == Some(i);
+        let card = egui::Frame::new()
+            .fill(theme::tint(color, if dim { 10 } else { 26 }))
+            .stroke(egui::Stroke::new(1.0, theme::tint(color, 110)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 8 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if lifted {
+                    // The card stays where it is, faded: its spot is not given away.
+                    ui.set_opacity(0.4);
+                }
+                ui.horizontal(|ui| {
+                    let g = grip(ui, shown);
+                    if g.dragged() {
+                        *drag_now = Some(i);
+                    }
+                    if g.drag_stopped() {
+                        if let Some(k) = drop_slot {
+                            // Slot k sits before card k; after removing card i the index shifts.
+                            *drop_at = Some((i, if k > i { k - 1 } else { k }));
+                        }
+                    }
+                    let mut on = !self.chain[i].bypass;
+                    if ui.checkbox(&mut on, "").on_hover_text("Enable / bypass").changed() {
+                        acts.push(Act::Bypass(i));
+                    }
+                    theme::effect_icon(ui, self.chain[i].spec.def.name, shown, 28.0);
+                    ui.label(egui::RichText::new(format!("{}. {title}", i + 1)).strong().size(16.0).color(shown));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                            acts.push(Act::Remove(i));
+                        }
+                        if self.running.is_some() {
+                            level_graph(ui, &self.chain[i].hist, shown);
+                        }
+                    });
+                });
+                let np = self.chain[i].spec.def.params.len();
+                ui.add_enabled_ui(!self.chain[i].bypass, |ui| {
+                    egui::Grid::new(format!("grid-{id}")).num_columns(2).show(ui, |ui| {
+                        for p in 0..np {
+                            let key = self.chain[i].spec.def.params[p].key;
+                            let cc = theme::control_accent(color, p);
+                            ui.horizontal(|ui| {
+                                theme::control_icon(ui, key, cc);
+                                ui.label(egui::RichText::new(key).color(cc));
+                            });
+                            let changed = ui
+                                .scope(|ui| {
+                                    let v = ui.visuals_mut();
+                                    v.selection.bg_fill = cc;
+                                    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.5, cc);
+                                    v.widgets.active.bg_stroke = egui::Stroke::new(1.5, cc);
+                                    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::tint(cc, 120));
+                                    param_widget(ui, &format!("{id}"), &mut self.chain[i].spec, p)
+                                })
+                                .inner;
+                            if changed {
+                                acts.push(Act::Param(i, p));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        let r = card.response.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 6.0, r.bottom())),
+            egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 },
+            shown,
+        );
+    }
+
+    /// The drop target before card `i`: a thin bar between cards, lit while a card is held over it.
+    fn draw_gap(&self, ui: &mut egui::Ui, i: usize, layout: ChainLayout, drop_slot: Option<usize>) -> egui::Rect {
+        let dragged_color = self.dragging.map(|d| theme::accent(self.chain[d.min(self.chain.len() - 1)].spec.def.name));
+        let size = if layout == ChainLayout::Column { egui::vec2(ui.available_width(), GAP) } else { egui::vec2(GAP, 150.0) };
+        let (slot, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if let (Some(c), true) = (dragged_color, drop_slot == Some(i)) {
+            let inner = if layout == ChainLayout::Column { slot.shrink2(egui::vec2(0.0, 1.0)) } else { slot.shrink2(egui::vec2(1.0, 0.0)) };
+            ui.painter().rect_filled(inner, 6.0, theme::tint(c, 90));
+            ui.painter().rect_stroke(inner, 6.0, egui::Stroke::new(2.0, c), egui::StrokeKind::Inside);
+        } else if dragged_color.is_some() && self.dragging != Some(i) && self.dragging.map(|d| d + 1) != Some(i) {
+            let white = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(40));
+            if layout == ChainLayout::Column {
+                let y = slot.center().y;
+                ui.painter().line_segment([egui::pos2(slot.left() + 12.0, y), egui::pos2(slot.right() - 12.0, y)], white);
+            } else {
+                let x = slot.center().x;
+                ui.painter().line_segment([egui::pos2(x, slot.top() + 8.0), egui::pos2(x, slot.bottom() - 8.0)], white);
+            }
+        }
+        slot
     }
 
     fn save_session(&mut self) {
@@ -1006,6 +1141,15 @@ impl eframe::App for App {
                 if ui.selectable_label(self.band.on, "Band").on_hover_text("A drummer and a bassist that follow your playing").clicked() {
                     self.band_open = !self.band_open;
                 }
+                ui.separator();
+                ui.label("Chain:");
+                let before = self.layout;
+                ui.selectable_value(&mut self.layout, ChainLayout::Column, "Column").on_hover_text("One effect per line");
+                ui.selectable_value(&mut self.layout, ChainLayout::Row, "Row").on_hover_text("Effects side by side, scrolling sideways");
+                ui.selectable_value(&mut self.layout, ChainLayout::Grid, "Grid").on_hover_text("Effects wrap into lines, in order left to right, top to bottom");
+                if self.layout != before {
+                    self.layout.save();
+                }
             });
             ui.add_space(2.0);
         });
@@ -1352,7 +1496,7 @@ impl eframe::App for App {
                 .iter()
                 .enumerate()
                 .filter(|(k, _)| *k != i && *k != i + 1)
-                .min_by(|a, b| (a.1.center().y - p.y).abs().total_cmp(&(b.1.center().y - p.y).abs()))
+                .min_by(|a, b| a.1.distance_to_pos(p).total_cmp(&b.1.distance_to_pos(p)).then((a.1.center().y - p.y).abs().total_cmp(&(b.1.center().y - p.y).abs())))
                 .map(|(k, _)| k),
             _ => None,
         };
@@ -1568,6 +1712,7 @@ impl eframe::App for App {
                                     }
                                 } else if ui
                                     .add_enabled(running, egui::Button::new(if audio { "● Record take" } else { "● Record roots" }))
+                                    .on_disabled_hover_text("Press Start (top left) first: the band and the recording need the audio running")
                                     .on_hover_text(if audio { "Starts at the top of the loop: play your part once through" } else { "Starts at the top of the loop: play each chord's root note where it changes (or click the lane to place them)" })
                                     .clicked()
                                 {
@@ -1868,117 +2013,70 @@ impl eframe::App for App {
                 return;
             }
             let n = self.chain.len();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if self.dragging.is_some() {
-                    // Scroll when the card is held near the top or bottom edge.
+            let layout = self.layout;
+            let mut inner = |this: &mut Self, ui: &mut egui::Ui| {
+                if this.dragging.is_some() {
+                    // Scroll when the card is held near an edge of the view.
                     if let Some(p) = ctx.pointer_interact_pos() {
                         let view = ui.clip_rect();
                         let speed = |d: f32| ((40.0 - d) / 40.0).clamp(0.0, 1.0) * 14.0;
                         let dy = speed(p.y - view.top()) - speed(view.bottom() - p.y);
-                        if dy != 0.0 {
-                            ui.scroll_with_delta(egui::vec2(0.0, dy));
+                        let dx = if layout == ChainLayout::Row { speed(p.x - view.left()) - speed(view.right() - p.x) } else { 0.0 };
+                        if dy != 0.0 || dx != 0.0 {
+                            ui.scroll_with_delta(egui::vec2(dx, dy));
                         }
                     }
                     ctx.request_repaint();
                 }
-                let dragged_color = self.dragging.map(|d| theme::accent(self.chain[d.min(n - 1)].spec.def.name));
-                for i in 0..=n {
-                    // The slot before card i: always the same height, lit up when it is the target.
-                    let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), GAP), egui::Sense::hover());
-                    new_gaps.push(slot);
-                    if let (Some(c), true) = (dragged_color, drop_slot == Some(i)) {
-                        let inner = slot.shrink2(egui::vec2(0.0, 1.0));
-                        ui.painter().rect_filled(inner, 6.0, theme::tint(c, 90));
-                        ui.painter().rect_stroke(inner, 6.0, egui::Stroke::new(2.0, c), egui::StrokeKind::Inside);
-                    } else if dragged_color.is_some() && self.dragging != Some(i) && self.dragging.map(|d| d + 1) != Some(i) {
-                        let y = slot.center().y;
-                        ui.painter().line_segment(
-                            [egui::pos2(slot.left() + 12.0, y), egui::pos2(slot.right() - 12.0, y)],
-                            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(40)),
-                        );
+                let card = |this: &mut Self, ui: &mut egui::Ui, i: usize, new_gaps: &mut Vec<egui::Rect>, acts: &mut Vec<Act>, drag_now: &mut Option<usize>, drop_at: &mut Option<(usize, usize)>| {
+                    new_gaps.push(this.draw_gap(ui, i, layout, drop_slot));
+                    if i < n {
+                        if layout == ChainLayout::Column {
+                            this.draw_card(ui, i, drop_slot, acts, drag_now, drop_at);
+                        } else {
+                            ui.allocate_ui_with_layout(egui::vec2(CARD_W, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                this.draw_card(ui, i, drop_slot, acts, drag_now, drop_at);
+                            });
+                        }
                     }
-                    if i == n {
-                        break;
+                };
+                match layout {
+                    ChainLayout::Column => {
+                        for i in 0..=n {
+                            card(this, ui, i, &mut new_gaps, &mut acts, &mut drag_now, &mut drop_at);
+                        }
                     }
-                    let (id, title) = (self.chain[i].id, self.chain[i].spec.def.title);
-                    let color = theme::accent(self.chain[i].spec.def.name);
-                    let dim = self.chain[i].bypass;
-                    let shown = if dim { theme::tint(color, 90) } else { color };
-                    let lifted = self.dragging == Some(i);
-                    let card = egui::Frame::new()
-                        .fill(theme::tint(color, if dim { 10 } else { 26 }))
-                        .stroke(egui::Stroke::new(1.0, theme::tint(color, 110)))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 8 })
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if lifted {
-                                // The card stays where it is, faded: its spot is not given away.
-                                ui.set_opacity(0.4);
+                    ChainLayout::Row => {
+                        ui.horizontal_top(|ui| {
+                            for i in 0..=n {
+                                card(this, ui, i, &mut new_gaps, &mut acts, &mut drag_now, &mut drop_at);
                             }
-                            ui.horizontal(|ui| {
-                                let g = grip(ui, shown);
-                                if g.dragged() {
-                                    drag_now = Some(i);
-                                }
-                                if g.drag_stopped() {
-                                    if let Some(k) = drop_slot {
-                                        // Slot k sits before card k; after removing card i the index shifts.
-                                        drop_at = Some((i, if k > i { k - 1 } else { k }));
-                                    }
-                                }
-                                let mut on = !self.chain[i].bypass;
-                                if ui.checkbox(&mut on, "").on_hover_text("Enable / bypass").changed() {
-                                    acts.push(Act::Bypass(i));
-                                }
-                                theme::effect_icon(ui, self.chain[i].spec.def.name, shown, 28.0);
-                                ui.label(egui::RichText::new(format!("{}. {title}", i + 1)).strong().size(16.0).color(shown));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("✕").on_hover_text("Remove").clicked() {
-                                        acts.push(Act::Remove(i));
-                                    }
-                                    if self.running.is_some() {
-                                        level_graph(ui, &self.chain[i].hist, shown);
-                                    }
-                                });
-                            });
-                            let np = self.chain[i].spec.def.params.len();
-                            ui.add_enabled_ui(!self.chain[i].bypass, |ui| {
-                                egui::Grid::new(format!("grid-{id}")).num_columns(2).show(ui, |ui| {
-                                    for p in 0..np {
-                                        let key = self.chain[i].spec.def.params[p].key;
-                                        let cc = theme::control_accent(color, p);
-                                        ui.horizontal(|ui| {
-                                            theme::control_icon(ui, key, cc);
-                                            ui.label(egui::RichText::new(key).color(cc));
-                                        });
-                                        let changed = ui
-                                            .scope(|ui| {
-                                                let v = ui.visuals_mut();
-                                                v.selection.bg_fill = cc;
-                                                v.widgets.hovered.bg_stroke = egui::Stroke::new(1.5, cc);
-                                                v.widgets.active.bg_stroke = egui::Stroke::new(1.5, cc);
-                                                v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::tint(cc, 120));
-                                                param_widget(ui, &format!("{id}"), &mut self.chain[i].spec, p)
-                                            })
-                                            .inner;
-                                        if changed {
-                                            acts.push(Act::Param(i, p));
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                            });
                         });
-                    let r = card.response.rect;
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 6.0, r.bottom())),
-                        egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 },
-                        shown,
-                    );
+                    }
+                    ChainLayout::Grid => {
+                        // as many cards per line as fit; the order reads left to right, top to bottom
+                        let per = (((ui.available_width() - GAP) / (CARD_W + GAP + 8.0)).floor() as usize).max(1);
+                        let mut i = 0;
+                        while i <= n {
+                            let end = (i + per).min(n + 1);
+                            ui.horizontal_top(|ui| {
+                                for k in i..end {
+                                    card(this, ui, k, &mut new_gaps, &mut acts, &mut drag_now, &mut drop_at);
+                                }
+                            });
+                            i = end;
+                        }
+                    }
                 }
-
-            });
+            };
+            match layout {
+                ChainLayout::Column | ChainLayout::Grid => {
+                    egui::ScrollArea::vertical().show(ui, |ui| inner(self, ui));
+                }
+                ChainLayout::Row => {
+                    egui::ScrollArea::both().show(ui, |ui| inner(self, ui));
+                }
+            }
         });
         self.gap_rects = new_gaps;
         self.dragging = drag_now;

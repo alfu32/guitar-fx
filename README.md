@@ -19,7 +19,9 @@ within one buffer, without resetting the effect (echo tails and reverb keep ring
 Add effects from the right panel, drag a card by its grip (⠿) to reorder, bypass with the
 checkbox, right-click a slider to reset it. Each card shows a level history of that
 effect's output. While dragging, the spot between cards under the pointer lights up (the
-slots are always reserved, so nothing shifts). The right panel also lists built-in chains
+slots are always reserved, so nothing shifts). **Chain: Column / Row / Grid** in the toolbar chooses the layout: one
+card per line, cards side by side (scrolling sideways), or cards wrapping into lines; the order always reads left to
+right, top to bottom, and dragging works the same in all three. The right panel also lists built-in chains
 (`presets/builtin/`); your own saved chains are on the left
 (`~/.config/guitar-fx/chains/`, `%APPDATA%\guitar-fx` on Windows,
 `~/Library/Application Support/guitar-fx` on macOS). The chain, gains, buffer and devices are
